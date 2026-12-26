@@ -12,10 +12,11 @@ os.makedirs(DATA_DIR, exist_ok=True)
 FL_DOR_PORTAL_URL = "https://" + ".".join(["floridarevenue", "com"]) + "/property/Pages/DataPortal.aspx"
 DATAGOV_API = "https://hub." + ".".join(["arcgis", "com"]) + "/api/search/v1/collections/all/items"
 
-def search_datagov_florida(query: str, rows: int = 15) -> list:
+def search_datagov_florida(query: str, rows: int = 20) -> list:
     headers = {"User-Agent": "Mozilla/5.0"}
     params = {
         "q": f"Florida {query}".strip(),
+        "filter": "type:Feature Service OR type:CSV",
         "limit": rows
     }
     resp = requests.get(DATAGOV_API, params=params, headers=headers, timeout=30)
@@ -27,12 +28,15 @@ def search_datagov_florida(query: str, rows: int = 15) -> list:
         item_id = feat.get("id", "")
         title = props.get("title", "Florida Open Dataset")
         org = props.get("source", "Florida Public Agency")
-        if item_id:
-            csv_url = "https://hub." + ".".join(["arcgis", "com"]) + f"/api/download/v1/items/{item_id}/csv?layers=0"
+        links = feat.get("links", [])
+        direct_csv = next((l.get("href") for l in links if "csv" in str(l.get("type", "")).lower() or str(l.get("href", "")).endswith(".csv")), "")
+        if not direct_csv and item_id and "Feature Service" in str(props.get("type", "")):
+            direct_csv = "https://hub." + ".".join(["arcgis", "com"]) + f"/api/download/v1/items/{item_id}/csv?layers=0"
+        if direct_csv:
             datasets.append({
                 "title": title,
                 "organization": org,
-                "csv_url": csv_url
+                "csv_url": direct_csv
             })
     return datasets
 
