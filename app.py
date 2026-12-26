@@ -12,7 +12,6 @@ st.set_page_config(page_title="US People Data Engine", layout="wide")
 st.title("🇺🇸 Multi-State US People & Contact Engine")
 st.caption("High-speed DuckDB processor • Name, Age, Address, Phone, Email & Medicare Eligibility (65+)")
 
-# Construct official NCSBE S3 URL safely
 S3_HOST = "https://" + ".".join(["s3", "amazonaws", "com"]) + "/dl." + ".".join(["ncsbe", "gov"]) + "/data"
 
 NC_MAJOR = {
@@ -51,7 +50,6 @@ def load_nc_zip(url: str) -> str:
                 f.write(zf.read(first_file))
     return txt_path
 
-# Global Sidebar Filters
 with st.sidebar:
     st.header("1. Age & Contact Filters")
     min_age = st.number_input("Minimum Age", min_value=18, max_value=110, value=65)
@@ -61,7 +59,6 @@ with st.sidebar:
 
 tab1, tab2 = st.tabs(["⚡ North Carolina (1-Click Live)", "🌴 Florida & Other States (File / Bulk Filter)"])
 
-# TAB 1: LIVE NORTH CAROLINA ENGINE
 with tab1:
     selected_sources = st.multiselect(
         "Select North Carolina Counties (100 Available)",
@@ -125,9 +122,8 @@ with tab1:
                     type="primary"
                 )
 
-# TAB 2: FLORIDA & MULTI-STATE BULK FILTER ENGINE
 with tab2:
-    st.info("Upload any Florida or US state CSV/TXT dataset (supports millions of rows) to filter by **State (FL)**, **Age**, and **Phone/Email** in seconds.")
+    st.info("Upload any Florida or US state CSV/TXT dataset to filter by **State (FL)**, **Age**, and **Phone/Email** in seconds.")
     uploaded_file = st.file_uploader("Upload Florida / State CSV or TXT File", type=["csv", "txt"])
     target_state_filter = st.text_input("Filter by State Code (leave blank for all states in file)", value="FL")
 
@@ -164,7 +160,6 @@ with tab2:
             addr_expr = "''" if addr_col == "(None)" else addr_col
             zip_expr = "''" if zip_col == "(None)" else zip_col
 
-            # Automatically handles exact age (e.g., 68) OR birth year/DOB (e.g., 1955 or 04/12/1955)
             age_calc = f"""
                 CASE 
                     WHEN TRY_CAST({age_or_dob_col} AS INTEGER) BETWEEN 18 AND 120 THEN TRY_CAST({age_or_dob_col} AS INTEGER)
@@ -179,7 +174,7 @@ with tab2:
             st_where = f"AND state = '{target_state_filter.strip().upper()}'" if target_state_filter.strip() else ""
             ph_where = "AND LENGTH(TRIM(phone_number)) >= 10" if (only_with_phone and phone_col != "(None)") else ""
 
-            query = f"""
+            sql_fl = f"""
                 SELECT DISTINCT * FROM (
                     SELECT 
                         {name_col} AS full_name,
@@ -199,3 +194,10 @@ with tab2:
                 WHERE age BETWEEN {min_age} AND {max_age}
                 {st_where}
                 {ph_where}
+                LIMIT {max_rows}
+            """
+            res_df = con.execute(sql_fl).df()
+            con.close()
+
+            st.success(f"Filtered **{len(res_df):,}** Florida / State records in seconds!")
+            st.dataframe(res_df, use_container_width=True)
