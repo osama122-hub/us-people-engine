@@ -115,3 +115,39 @@ def query_oh_files(file_paths: list, min_age: int, max_age: int, city_filter: st
     df = con.execute(f"SELECT DISTINCT * FROM ({full_sql}) WHERE age BETWEEN {min_age} AND {max_age} {ct_sql} LIMIT {max_rows}").df()
     con.close()
     return df
+
+FL_PUBLIC_FEEDS = {
+    "Florida DBPR - Licensed Real Estate & Professionals (Public Feed)": "https://myfloridalicense.com",
+    "Florida DBPR - Construction & Contractors (Public Feed)": "https://myfloridalicense.com",
+    "Florida DBPR - Cosmetology & Personal Care (Public Feed)": "https://myfloridalicense.com",
+}
+
+def query_fl_public_feed(url: str, cache_name: str, city_filter: str, only_phone: bool, max_rows: int) -> pd.DataFrame:
+    fp = download_and_extract(url, cache_name)
+    con = duckdb.connect()
+    raw_df = con.execute(f"SELECT * FROM read_csv_auto('{fp}', ignore_errors=true, all_varchar=true) LIMIT 1").df()
+    cols = [c.upper() for c in raw_df.columns]
+    
+    # Map standard FL DBPR columns dynamically
+    name_col = raw_df.columns[2] if len(raw_df.columns) > 2 else raw_df.columns[0]
+    addr_col = raw_df.columns[4] if len(raw_df.columns) > 4 else "''"
+    city_col = raw_df.columns[6] if len(raw_df.columns) > 6 else "''"
+    state_col = raw_df.columns[7] if len(raw_df.columns) > 7 else "'FL'"
+    zip_col = raw_df.columns[8] if len(raw_df.columns) > 8 else "''"
+    phone_col = raw_df.columns[10] if len(raw_df.columns) > 10 else "''"
+
+    ct_sql = f"AND UPPER(TRIM(city)) LIKE '%{city_filter.strip().upper()}%'" if city_filter.strip() else ""
+    ph_sql = "AND phone_number IS NOT NULL AND LENGTH(TRIM(phone_number)) >= 10" if only_phone else ""
+
+    q = (
+        f"SELECT DISTINCT * FROM ("
+        f"SELECT TRIM({name_col}) AS full_name, 'FL' AS state, TRIM({city_col}) AS city, "
+        f"TRIM({zip_col}) AS zip_code, TRIM({addr_col}) AS street_address, TRIM({phone_col}) AS phone_number, "
+        f"'Florida Public DBPR Registry (Compliant Public Record)' AS compliance_notice "
+        f"FROM read_csv_auto('{fp}', ignore_errors=true, all_varchar=true) "
+        f"WHERE UPPER(TRIM({state_col})) = 'FL'"
+        f") WHERE full_name IS NOT NULL AND full_name <> '' {ct_sql} {ph_sql} LIMIT {max_rows}"
+    )
+    df = con.execute(q).df()
+    con.close()
+    return df
