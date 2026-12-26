@@ -41,7 +41,7 @@ with tab1:
     if st.button("🌴 Extract Live Florida Contacts", type="primary"):
         with st.spinner("Fetching live Florida public registry..."):
             try:
-                cache_key = "fl_" + fl_choice.split("-")[1].strip().split()[0].lower()
+                cache_key = "fl_npi_live"
                 df_fl_live = query_fl_public_feed(FL_PUBLIC_FEEDS[fl_choice], cache_key, city_filter, only_with_phone, max_rows)
                 if format_phones and not df_fl_live.empty:
                     df_fl_live["phone_number"] = df_fl_live["phone_number"].apply(clean_phone)
