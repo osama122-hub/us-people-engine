@@ -2,3 +2,5 @@ streamlit
 duckdb
 pandas
 requests
+ddgs
+beautifulsoup4
