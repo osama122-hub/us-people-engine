@@ -23,7 +23,7 @@ c1, c2 = st.columns([2, 1])
 with c1:
     selected_county = st.selectbox("Select Florida County (67 Counties)", list(FL_67_COUNTIES.keys()), index=0)
 with c2:
-    roll_year = st.selectbox("Tax Roll Year", ["2025", "2024", "2023"], index=0)
+    roll_year = st.selectbox("Tax Roll Year", ["2026", "2025", "2024"], index=0)
 
 if st.button("⚡ Fetch & Extract Florida County Homeowners", type="primary"):
     with st.spinner(f"Fetching {selected_county} County ({roll_year}) NAL roll & filtering in DuckDB..."):
