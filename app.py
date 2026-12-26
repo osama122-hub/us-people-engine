@@ -1,207 +1,145 @@
 import streamlit as st
 import duckdb
-import pandas as pd
-import requests
-import zipfile
-import io
 import os
-import re
 from datetime import datetime
+from engine import (
+    DATA_DIR, NC_TOP_COUNTIES, OH_TOP_COUNTIES, get_all_nc_sources,
+    clean_phone, download_and_extract, query_nc_files, query_oh_files
+)
 
 st.set_page_config(page_title="US People Data Engine", layout="wide")
 
-st.title("🇺🇸 Multi-State US People & Contact Engine")
-st.caption("High-speed DuckDB portal • Filtered by State, Age Limit, Phone & Medicare Eligibility (65+)")
+st.title("🇺🇸 Compliant US People & Demographic Portal")
+st.caption("High-speed DuckDB engine • Filtered by State, Age Limit, City & Medicare Eligibility (65+)")
 
-NC_HOST = "https://" + ".".join(["s3", "amazonaws", "com"]) + "/dl." + ".".join(["ncsbe", "gov"]) + "/data"
-OH_HOST = "https://www6." + ".".join(["ohiosos", "gov"]) + "/ords/f?p=VOTERFTP:DOWNLOAD::FILE:NO:2:P2_PRODUCT_NUMBER:"
-
-NC_TOP_COUNTIES = {
-    "Wake County, NC (Raleigh)": f"{NC_HOST}/ncvoter92.zip",
-    "Mecklenburg County, NC (Charlotte)": f"{NC_HOST}/ncvoter60.zip",
-    "Guilford County, NC (Greensboro)": f"{NC_HOST}/ncvoter41.zip",
-    "Forsyth County, NC (Winston-Salem)": f"{NC_HOST}/ncvoter34.zip",
-    "Cumberland County, NC (Fayetteville)": f"{NC_HOST}/ncvoter26.zip",
-    "Durham County, NC (Durham)": f"{NC_HOST}/ncvoter32.zip",
-    "Buncombe County, NC (Asheville)": f"{NC_HOST}/ncvoter11.zip",
-    "Union County, NC (Monroe)": f"{NC_HOST}/ncvoter90.zip",
-    "New Hanover County, NC (Wilmington)": f"{NC_HOST}/ncvoter65.zip",
-    "Gaston County, NC (Gastonia)": f"{NC_HOST}/ncvoter36.zip",
-}
-
-ALL_NC_SOURCES = dict(NC_TOP_COUNTIES)
-existing_urls = set(NC_TOP_COUNTIES.values())
-for cid in range(1, 101):
-    url = f"{NC_HOST}/ncvoter{cid}.zip"
-    if url not in existing_urls:
-        ALL_NC_SOURCES[f"NC County #{cid:03d}"] = url
-
-OH_TOP_COUNTIES = {
-    "Franklin County, OH (Columbus)": f"{OH_HOST}25",
-    "Cuyahoga County, OH (Cleveland)": f"{OH_HOST}18",
-    "Hamilton County, OH (Cincinnati)": f"{OH_HOST}31",
-    "Summit County, OH (Akron)": f"{OH_HOST}77",
-    "Montgomery County, OH (Dayton)": f"{OH_HOST}57",
-    "Lucas County, OH (Toledo)": f"{OH_HOST}48",
-}
-
-DATA_DIR = "data_cache"
-os.makedirs(DATA_DIR, exist_ok=True)
-
-def clean_phone(val: str) -> str:
-    if not val:
-        return ""
-    digits = re.sub(r"\D", "", str(val))
-    if len(digits) == 11 and digits.startswith("1"):
-        digits = digits[1:]
-    if len(digits) == 10:
-        return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
-    return digits
-
-def download_and_extract(url: str, cache_prefix: str) -> str:
-    txt_path = os.path.join(DATA_DIR, f"{cache_prefix}.txt")
-    if not os.path.exists(txt_path):
-        headers = {"User-Agent": "Mozilla/5.0"}
-        resp = requests.get(url, headers=headers, timeout=90)
-        resp.raise_for_status()
-        content = resp.content
-        if content[:2] == b"PK":
-            with zipfile.ZipFile(io.BytesIO(content)) as zf:
-                first_file = zf.namelist()[0]
-                with open(txt_path, "wb") as f:
-                    f.write(zf.read(first_file))
-        else:
-            with open(txt_path, "wb") as f:
-                f.write(content)
-    return txt_path
+with st.expander("⚖️ Built-In Compliance & Legitimate Use Guidelines", expanded=False):
+    st.markdown(
+        "- **Permitted Use:** Public voter and demographic files are intended for lawful research, analytics, or permitted outreach in compliance with state law.\n"
+        "- **Telemarketing / DNC:** Any phone numbers exported from public records must be scrubbed against the **FTC National Do Not Call (DNC) Registry** before calling or texting.\n"
+        "- **Insurance Accuracy:** Ages **65+** are labeled strictly as **Medicare Eligible (Demographic)**. Never claim a specific private insurer (UnitedHealthcare/BCBS) without explicit consumer opt-in."
+    )
 
 with st.sidebar:
-    st.header("1. Age & Output Controls")
+    st.header("1. Global Filters")
     min_age = st.number_input("Minimum Age", min_value=18, max_value=110, value=65)
     max_age = st.number_input("Maximum Age", min_value=18, max_value=110, value=85)
+    city_filter = st.text_input("Filter by City (optional)", value="")
     only_with_phone = st.checkbox("Require Phone Number", value=True)
-    format_phones = st.checkbox("Format Phones as (XXX) XXX-XXXX", value=True)
+    format_phones = st.checkbox("Format Phones (XXX) XXX-XXXX", value=True)
     max_rows = st.number_input("Max Records to Extract", min_value=100, max_value=250000, value=10000, step=1000)
 
 tab1, tab2, tab3 = st.tabs([
     "⚡ North Carolina (Live)",
     "⚡ Ohio (Live)",
-    "📂 Florida & Other States (Bulk File Filter)"
+    "🌴 Florida & Other States (Bulk File Filter)"
 ])
 
 with tab1:
-    select_all_top = st.checkbox("Select All Top 10 Largest NC Counties (Fast Bulk Pull)", value=False)
-    default_nc = list(NC_TOP_COUNTIES.keys()) if select_all_top else ["Wake County, NC (Raleigh)"]
-    
-    selected_nc = st.multiselect(
-        "Choose North Carolina Counties (100 Available)",
-        options=list(ALL_NC_SOURCES.keys()),
-        default=default_nc
-    )
+    all_nc = get_all_nc_sources()
+    select_top = st.checkbox("Select All Top 10 Largest NC Counties", value=False)
+    default_nc = list(NC_TOP_COUNTIES.keys()) if select_top else ["Wake County, NC (Raleigh)"]
+    selected_nc = st.multiselect("North Carolina Counties (100 Available)", list(all_nc.keys()), default=default_nc)
+
     if st.button("⚡ Extract NC Contacts", type="primary"):
         if not selected_nc:
             st.warning("Select at least one county.")
         else:
-            file_paths = []
-            progress = st.progress(0)
-            with st.spinner("Downloading & caching official public county files..."):
-                for idx, label in enumerate(selected_nc):
+            paths = []
+            prog = st.progress(0)
+            with st.spinner("Downloading & caching official NC records..."):
+                for i, lbl in enumerate(selected_nc):
                     try:
-                        url = ALL_NC_SOURCES[label]
-                        prefix = url.split("/")[-1].replace(".zip", "")
-                        path = download_and_extract(url, prefix)
-                        file_paths.append(path)
+                        url = all_nc[lbl]
+                        paths.append(download_and_extract(url, url.split("/")[-1].replace(".zip", "")))
                     except Exception as e:
-                        st.error(f"Could not load {label}: {e}")
-                    progress.progress((idx + 1) / len(selected_nc))
-
-            if file_paths:
-                with st.spinner("Querying & deduplicating contacts with DuckDB..."):
-                    con = duckdb.connect()
-                    current_year = datetime.now().year
-                    queries = []
-                    for fp in file_paths:
-                        q = (
-                            f"SELECT TRIM(first_name || ' ' || COALESCE(middle_name || ' ', '') || last_name) AS full_name, "
-                            f"({current_year} - TRY_CAST(birth_year AS INTEGER)) AS age, "
-                            f"'NC' AS state, res_city_desc AS city, zip_code, "
-                            f"res_street_address AS street_address, full_phone_number AS phone_number, "
-                            f"CASE WHEN ({current_year} - TRY_CAST(birth_year AS INTEGER)) >= 65 "
-                            f"THEN 'Medicare Eligible (65+)' ELSE 'Under-65 Commercial Demographic' END AS coverage_eligibility "
-                            f"FROM read_csv('{fp}', delim='\t', header=true, ignore_errors=true, all_varchar=true) "
-                            f"WHERE status_cd = 'A' AND TRY_CAST(birth_year AS INTEGER) IS NOT NULL"
-                        )
-                        queries.append(q)
-                    full_sql = " UNION ALL ".join(queries)
-                    ph_clause = "AND phone_number IS NOT NULL AND LENGTH(TRIM(phone_number)) >= 10" if only_with_phone else ""
-                    final_nc_sql = f"SELECT DISTINCT * FROM ({full_sql}) WHERE age BETWEEN {min_age} AND {max_age} {ph_clause} LIMIT {max_rows}"
-                    df = con.execute(final_nc_sql).df()
-                    con.close()
-
+                        st.error(f"Error loading {lbl}: {e}")
+                    prog.progress((i + 1) / len(selected_nc))
+            if paths:
+                df = query_nc_files(paths, min_age, max_age, only_with_phone, city_filter, max_rows)
                 if format_phones and not df.empty:
                     df["phone_number"] = df["phone_number"].apply(clean_phone)
-
-                st.success(f"Extracted **{len(df):,}** unique NC contacts!")
+                st.success(f"Extracted **{len(df):,}** unique NC records!")
                 st.dataframe(df, use_container_width=True)
-                st.download_button(
-                    label=f"📥 Download {len(df):,} NC Contacts (CSV)",
-                    data=df.to_csv(index=False).encode("utf-8"),
-                    file_name=f"nc_contacts_{min_age}_to_{max_age}.csv",
-                    mime="text/csv",
-                    type="primary"
-                )
+                st.download_button(f"📥 Download {len(df):,} NC Records (CSV)", df.to_csv(index=False).encode("utf-8"), f"nc_data_{min_age}_{max_age}.csv", "text/csv", type="primary")
 
 with tab2:
-    selected_oh = st.multiselect(
-        "Choose Ohio Counties",
-        options=list(OH_TOP_COUNTIES.keys()),
-        default=["Franklin County, OH (Columbus)"]
-    )
+    selected_oh = st.multiselect("Ohio Counties", list(OH_TOP_COUNTIES.keys()), default=["Franklin County, OH (Columbus)"])
     if st.button("⚡ Extract OH Contacts", type="primary"):
         if not selected_oh:
             st.warning("Select at least one Ohio county.")
         else:
-            file_paths = []
-            with st.spinner("Downloading official Ohio public records..."):
-                for label in selected_oh:
+            paths = []
+            with st.spinner("Downloading official OH records..."):
+                for lbl in selected_oh:
                     try:
-                        url = OH_TOP_COUNTIES[label]
-                        cid = url.split(":")[-1]
-                        path = download_and_extract(url, f"oh_county_{cid}")
-                        file_paths.append(path)
+                        url = OH_TOP_COUNTIES[lbl]
+                        paths.append(download_and_extract(url, f"oh_{url.split(':')[-1]}"))
                     except Exception as e:
-                        st.error(f"Could not load {label}: {e}")
-
-            if file_paths:
-                with st.spinner("Filtering Ohio records with DuckDB..."):
-                    con = duckdb.connect()
-                    current_year = datetime.now().year
-                    queries = []
-                    for fp in file_paths:
-                        q = (
-                            f"SELECT TRIM(FIRST_NAME || ' ' || COALESCE(MIDDLE_NAME || ' ', '') || LAST_NAME) AS full_name, "
-                            f"({current_year} - TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER)) AS age, "
-                            f"'OH' AS state, RESIDENTIAL_CITY AS city, RESIDENTIAL_ZIP AS zip_code, "
-                            f"RESIDENTIAL_ADDRESS1 AS street_address, '' AS phone_number, "
-                            f"CASE WHEN ({current_year} - TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER)) >= 65 "
-                            f"THEN 'Medicare Eligible (65+)' ELSE 'Under-65 Commercial Demographic' END AS coverage_eligibility "
-                            f"FROM read_csv('{fp}', delim=',', header=true, ignore_errors=true, all_varchar=true) "
-                            f"WHERE VOTER_STATUS = 'ACTIVE' AND TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER) IS NOT NULL"
-                        )
-                        queries.append(q)
-                    full_sql = " UNION ALL ".join(queries)
-                    final_oh_sql = f"SELECT DISTINCT * FROM ({full_sql}) WHERE age BETWEEN {min_age} AND {max_age} LIMIT {max_rows}"
-                    df_oh = con.execute(final_oh_sql).df()
-                    con.close()
-
-                st.success(f"Extracted **{len(df_oh):,}** unique Ohio contacts!")
+                        st.error(f"Error loading {lbl}: {e}")
+            if paths:
+                df_oh = query_oh_files(paths, min_age, max_age, city_filter, max_rows)
+                st.success(f"Extracted **{len(df_oh):,}** unique OH records!")
                 st.dataframe(df_oh, use_container_width=True)
-                st.download_button(
-                    label=f"📥 Download {len(df_oh):,} OH Contacts (CSV)",
-                    data=df_oh.to_csv(index=False).encode("utf-8"),
-                    file_name=f"oh_contacts_{min_age}_to_{max_age}.csv",
-                    mime="text/csv",
-                    type="primary"
-                )
+                st.download_button(f"📥 Download {len(df_oh):,} OH Records (CSV)", df_oh.to_csv(index=False).encode("utf-8"), f"oh_data_{min_age}_{max_age}.csv", "text/csv", type="primary")
 
 with tab3:
+    st.info("Upload any compliant Florida or US state CSV/TXT dataset to filter by **State (FL)**, **Age**, **City**, and **Phone/Email** in seconds.")
+    up_file = st.file_uploader("Upload Florida / State CSV or TXT File", type=["csv", "txt"])
+    st_code = st.text_input("Filter by State Code (leave blank for all states)", value="FL")
+
+    if up_file is not None:
+        t_path = os.path.join(DATA_DIR, up_file.name)
+        with open(t_path, "wb") as f:
+            f.write(up_file.getbuffer())
+        con = duckdb.connect()
+        cols = list(con.execute(f"SELECT * FROM read_csv_auto('{t_path}', ignore_errors=true, all_varchar=true) LIMIT 1").df().columns)
+
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            name_c = st.selectbox("Name Column", cols, index=0)
+            age_c = st.selectbox("Age or Birth Year/DOB Column", cols, index=min(1, len(cols) - 1))
+        with c2:
+            state_c = st.selectbox("State Column", ["(None - Force FL)"] + cols, index=0)
+            city_c = st.selectbox("City Column", ["(None)"] + cols, index=0)
+        with c3:
+            phone_c = st.selectbox("Phone Column", ["(None)"] + cols, index=0)
+            email_c = st.selectbox("Email Column", ["(None)"] + cols, index=0)
+        with c4:
+            addr_c = st.selectbox("Address Column", ["(None)"] + cols, index=0)
+            zip_c = st.selectbox("Zip Column", ["(None)"] + cols, index=0)
+
+        if st.button("⚡ Filter Florida / State File", type="primary"):
+            yr = datetime.now().year
+            s_expr = "'FL'" if state_c == "(None - Force FL)" else f"UPPER(TRIM({state_c}))"
+            c_expr = "''" if city_c == "(None)" else city_c
+            p_expr = "''" if phone_c == "(None)" else phone_c
+            e_expr = "''" if email_c == "(None)" else email_c
+            a_expr = "''" if addr_c == "(None)" else addr_c
+            z_expr = "''" if zip_c == "(None)" else zip_c
+
+            age_sql = (
+                f"CASE WHEN TRY_CAST({age_c} AS INTEGER) BETWEEN 18 AND 120 THEN TRY_CAST({age_c} AS INTEGER) "
+                f"WHEN TRY_CAST(RIGHT(TRIM({age_c}), 4) AS INTEGER) BETWEEN 1900 AND {yr} THEN ({yr} - TRY_CAST(RIGHT(TRIM({age_c}), 4) AS INTEGER)) "
+                f"WHEN TRY_CAST(LEFT(TRIM({age_c}), 4) AS INTEGER) BETWEEN 1900 AND {yr} THEN ({yr} - TRY_CAST(LEFT(TRIM({age_c}), 4) AS INTEGER)) "
+                f"ELSE NULL END"
+            )
+            w_st = f"AND state = '{st_code.strip().upper()}'" if st_code.strip() else ""
+            w_ct = f"AND UPPER(TRIM(city)) LIKE '%{city_filter.strip().upper()}%'" if (city_filter.strip() and city_c != "(None)") else ""
+            w_ph = "AND LENGTH(TRIM(phone_number)) >= 10" if (only_with_phone and phone_c != "(None)") else ""
+
+            q_fl = (
+                f"SELECT DISTINCT * FROM ("
+                f"SELECT {name_c} AS full_name, {age_sql} AS age, {s_expr} AS state, {c_expr} AS city, "
+                f"{z_expr} AS zip_code, {a_expr} AS street_address, {p_expr} AS phone_number, {e_expr} AS email, "
+                f"CASE WHEN ({age_sql}) >= 65 THEN 'Medicare Eligible (65+)' ELSE 'Under-65 Demographic' END AS coverage_eligibility, "
+                f"'User-Uploaded File - Verify Opt-In & DNC Compliance' AS compliance_notice "
+                f"FROM read_csv_auto('{t_path}', ignore_errors=true, all_varchar=true)"
+                f") WHERE age BETWEEN {min_age} AND {max_age} {w_st} {w_ct} {w_ph} LIMIT {max_rows}"
+            )
+            res = con.execute(q_fl).df()
+            con.close()
+            if format_phones and not res.empty and "phone_number" in res.columns:
+                res["phone_number"] = res["phone_number"].apply(clean_phone)
+            st.success(f"Filtered **{len(res):,}** records in seconds!")
+            st.dataframe(res, use_container_width=True)
+            st.download_button(f"📥 Download {len(res):,} Filtered Records (CSV)", res.to_csv(index=False).encode("utf-8"), f"fl_filtered_{min_age}_{max_age}.csv", "text/csv", type="primary")
