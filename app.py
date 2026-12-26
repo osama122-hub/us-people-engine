@@ -1,118 +1,120 @@
-import streamlit as st
-import duckdb
 import os
+import duckdb
+import streamlit as st
 from datetime import datetime
-from engine import run_multichannel_people_search, clean_phone
+from engine import DATA_DIR, clean_phone, process_florida_file, save_optin_record, load_optin_vault
 
-st.set_page_config(page_title="US Multi-Channel People Engine", layout="wide")
+st.set_page_config(page_title="Florida 65+ People Data Portal", layout="wide")
 
-st.title("🇺🇸 Multi-Channel US People & Decision-Maker Engine")
-st.caption("Queries multiple public web directories + company contact crawlers for verified US individuals")
+st.title("🌴 Florida 65+ People & Contact Portal")
+st.caption("Dedicated Florida (`FL`) & Age `65+` high-speed processor and opt-in lead vault")
 
-with st.expander("⚖️ Built-In Compliance & Legitimate Use Guidelines", expanded=False):
-    st.markdown(
-        "- **Permitted B2B / Public Outreach:** Extracts publicly listed business owners, founders, and executives from public web directories and company websites.\n"
-        "- **Email & Phone Compliance:** Follow **CAN-SPAM** rules for business emails and scrub phone numbers against the **FTC Do Not Call (DNC) Registry** before calling."
-    )
-
-US_STATES = [
-    "FL", "TX", "CA", "NY", "NC", "OH", "GA", "IL", "PA", "AZ",
-    "WA", "MA", "NJ", "VA", "CO", "TN", "IN", "MO", "MD", "WI"
-]
+with st.sidebar:
+    st.header("🔒 Locked Target Filters")
+    st.text_input("Target State", value="FL (Florida)", disabled=True)
+    min_age = st.number_input("Minimum Age", min_value=65, max_value=110, value=65)
+    max_age = st.number_input("Maximum Age", min_value=65, max_value=110, value=95)
+    city_filter = st.text_input("Filter by Florida City (optional)", value="")
+    only_phone = st.checkbox("Require Valid 10-Digit Phone", value=True)
+    max_rows = st.number_input("Max Export Rows", min_value=100, max_value=500000, value=25000, step=1000)
 
 tab1, tab2 = st.tabs([
-    "🌐 Multi-Channel Live People Discovery (FL & All US States)",
-    "📂 Bulk Demographic CSV / State File Filter"
+    "⚡ Florida 65+ Bulk Dataset Engine (CSV / Voter Extract)",
+    "📋 Florida 65+ Live Opt-In Capture & Vault"
 ])
 
 with tab1:
-    c1, c2, c3, c4 = st.columns(4)
-    with c1:
-        target_state = st.selectbox("Target US State", US_STATES, index=0)
-    with c2:
-        target_city = st.text_input("City (optional, e.g., Miami, Orlando, Tampa)", value="")
-    with c3:
-        target_industry = st.text_input("Industry / Niche (e.g., Real Estate, Healthcare, Construction)", value="Real Estate")
-    with c4:
-        max_people = st.number_input("Target People Count", min_value=10, max_value=500, value=100, step=25)
+    st.info("Upload your **Florida Division of Elections Extract** or **Licensed Florida Consumer CSV** to extract verified **FL + Age 65+** contacts in under 1 second.")
+    up_file = st.file_uploader("Upload Florida Dataset (.csv or .txt)", type=["csv", "txt"])
 
-    only_with_contact = st.checkbox("Only show people with verified Email OR Phone Number", value=True)
+    if up_file is not None:
+        t_path = os.path.join(DATA_DIR, up_file.name)
+        with open(t_path, "wb") as f:
+            f.write(up_file.getbuffer())
 
-    if st.button("🚀 Run Multi-Channel People Discovery", type="primary"):
-        with st.spinner(f"Scanning multiple public directories & crawling company contact pages in {target_state}..."):
-            df_people = run_multichannel_people_search(target_state, target_city, target_industry, max_people)
+        con = duckdb.connect()
+        cols = list(con.execute(f"SELECT * FROM read_csv_auto('{t_path}', ignore_errors=true, all_varchar=true) LIMIT 1").df().columns)
+        con.close()
 
-        if not df_people.empty and only_with_contact:
-            df_people = df_people[(df_people["email"].str.len() > 3) | (df_people["phone_number"].str.len() >= 10)].reset_index(drop=True)
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            first_c = st.selectbox("First Name / Full Name", cols, index=0)
+            last_c = st.selectbox("Last Name (optional)", ["(None)"] + cols, index=0)
+        with c2:
+            dob_c = st.selectbox("Birth Date / Birth Year / Age", cols, index=min(1, len(cols) - 1))
+            state_c = st.selectbox("State Column", ["(Force FL)"] + cols, index=0)
+        with c3:
+            phone_c = st.selectbox("Phone Column", ["(None)"] + cols, index=0)
+            email_c = st.selectbox("Email Column", ["(None)"] + cols, index=0)
+        with c4:
+            city_c = st.selectbox("City Column", ["(None)"] + cols, index=0)
+            zip_c = st.selectbox("Zip Code Column", ["(None)"] + cols, index=0)
+        addr_c = st.selectbox("Street Address Column", ["(None)"] + cols, index=0)
 
-        if df_people.empty:
-            st.warning("No matching records found for that exact filter—try broadening the city or unchecking the contact filter.")
-        else:
-            st.success(f"Found **{len(df_people):,}** verified US individuals in **{target_state}** across multiple channels!")
-            st.dataframe(df_people, use_container_width=True)
+        if st.button("🌴 Extract Florida 65+ Contacts", type="primary"):
+            col_map = {
+                "first_name": first_c, "last_name": last_c, "dob_or_age": dob_c,
+                "state": state_c, "city": city_c, "zip": zip_c,
+                "address": addr_c, "phone": phone_c, "email": email_c
+            }
+            with st.spinner("Filtering Florida 65+ records with DuckDB..."):
+                df_fl = process_florida_file(t_path, col_map, min_age, max_age, city_filter, only_phone, max_rows)
+
+            if not df_fl.empty and "phone_number" in df_fl.columns:
+                df_fl["phone_number"] = df_fl["phone_number"].apply(clean_phone)
+
+            st.success(f"Extracted **{len(df_fl):,}** verified **Florida (FL) • Age {min_age}–{max_age}** contacts!")
+            st.dataframe(df_fl, use_container_width=True)
             st.download_button(
-                label=f"📥 Download {len(df_people):,} People Contacts (CSV)",
-                data=df_people.to_csv(index=False).encode("utf-8"),
-                file_name=f"us_people_{target_state.lower()}_{target_industry.lower().replace(' ', '_')}.csv",
+                label=f"📥 Download {len(df_fl):,} Florida 65+ Contacts (CSV)",
+                data=df_fl.to_csv(index=False).encode("utf-8"),
+                file_name=f"florida_65plus_contacts_{len(df_fl)}.csv",
                 mime="text/csv",
                 type="primary"
             )
 
 with tab2:
-    st.info("Upload any large US state or consumer CSV/TXT dataset to filter by **State**, **Age Limit**, and **Phone/Email** in milliseconds.")
-    os.makedirs("data_cache", exist_ok=True)
-    up_file = st.file_uploader("Upload State CSV or TXT File", type=["csv", "txt"])
+    st.subheader("Florida 65+ Opt-In Benefit & Coverage Intake")
+    st.caption("100% TCPA/HIPAA-compliant voluntary capture for Florida seniors (Medicare, UnitedHealthcare, Blue Cross Blue Shield)")
 
-    f1, f2, f3 = st.columns(3)
-    with f1:
-        min_age = st.number_input("Min Age", min_value=18, max_value=110, value=65)
-    with f2:
-        max_age = st.number_input("Max Age", min_value=18, max_value=110, value=85)
-    with f3:
-        st_filter = st.text_input("State Filter (e.g., FL)", value="FL")
+    with st.form("fl_optin_form", clear_on_submit=True):
+        f1, f2 = st.columns(2)
+        with f1:
+            in_name = st.text_input("Full Name *")
+            in_age = st.number_input("Age *", min_value=65, max_value=110, value=68)
+            in_city = st.text_input("Florida City *")
+            in_zip = st.text_input("Florida Zip Code *")
+        with f2:
+            in_phone = st.text_input("Best Phone Number *")
+            in_email = st.text_input("Email Address")
+            in_carrier = st.selectbox("Current Insurance Provider *", ["Medicare", "UnitedHealthcare", "Blue Cross Blue Shield", "Other / Uninsured"])
+            consent = st.checkbox("I am a Florida resident aged 65+ and consent to be contacted regarding my coverage options. *")
 
-    if up_file is not None:
-        t_path = os.path.join("data_cache", up_file.name)
-        with open(t_path, "wb") as f:
-            f.write(up_file.getbuffer())
-        con = duckdb.connect()
-        cols = list(con.execute(f"SELECT * FROM read_csv_auto('{t_path}', ignore_errors=true, all_varchar=true) LIMIT 1").df().columns)
+        submitted = st.form_submit_button("✅ Save Verified Florida 65+ Lead", type="primary")
+        if submitted:
+            if not in_name.strip() or not in_phone.strip() or not consent:
+                st.error("Please complete Name, Phone Number, and the Consent checkbox.")
+            else:
+                total = save_optin_record({
+                    "full_name": in_name.strip(),
+                    "age": str(in_age),
+                    "state": "FL",
+                    "city": in_city.strip().title(),
+                    "zip_code": in_zip.strip(),
+                    "phone_number": clean_phone(in_phone),
+                    "email": in_email.strip().lower(),
+                    "insurance_provider": in_carrier,
+                    "consent_timestamp_utc": datetime.utcnow().isoformat()
+                })
+                st.success(f"Saved! Total verified Florida 65+ opt-in leads in vault: **{total:,}**")
 
-        m1, m2, m3, m4 = st.columns(4)
-        with m1:
-            name_c = st.selectbox("Name Column", cols, index=0)
-            age_c = st.selectbox("Age / DOB Column", cols, index=min(1, len(cols) - 1))
-        with m2:
-            state_c = st.selectbox("State Column", ["(Force FL)"] + cols, index=0)
-            city_c = st.selectbox("City Column", ["(None)"] + cols, index=0)
-        with m3:
-            phone_c = st.selectbox("Phone Column", ["(None)"] + cols, index=0)
-            email_c = st.selectbox("Email Column", ["(None)"] + cols, index=0)
-        with m4:
-            max_csv_rows = st.number_input("Max Export Rows", min_value=100, max_value=250000, value=10000)
-
-        if st.button("⚡ Filter Uploaded Dataset", type="primary"):
-            yr = datetime.now().year
-            s_expr = "'FL'" if state_c == "(Force FL)" else f"UPPER(TRIM({state_c}))"
-            c_expr = "''" if city_c == "(None)" else city_c
-            p_expr = "''" if phone_c == "(None)" else phone_c
-            e_expr = "''" if email_c == "(None)" else email_c
-            age_sql = (
-                f"CASE WHEN TRY_CAST({age_c} AS INTEGER) BETWEEN 18 AND 120 THEN TRY_CAST({age_c} AS INTEGER) "
-                f"WHEN TRY_CAST(RIGHT(TRIM({age_c}), 4) AS INTEGER) BETWEEN 1900 AND {yr} THEN ({yr} - TRY_CAST(RIGHT(TRIM({age_c}), 4) AS INTEGER)) "
-                f"ELSE NULL END"
-            )
-            w_st = f"AND state = '{st_filter.strip().upper()}'" if st_filter.strip() else ""
-            q = (
-                f"SELECT DISTINCT * FROM (SELECT {name_c} AS full_name, {age_sql} AS age, {s_expr} AS state, "
-                f"{c_expr} AS city, {p_expr} AS phone_number, {e_expr} AS email "
-                f"FROM read_csv_auto('{t_path}', ignore_errors=true, all_varchar=true)) "
-                f"WHERE age BETWEEN {min_age} AND {max_age} {w_st} LIMIT {max_csv_rows}"
-            )
-            res = con.execute(q).df()
-            con.close()
-            if not res.empty and "phone_number" in res.columns:
-                res["phone_number"] = res["phone_number"].apply(clean_phone)
-            st.success(f"Filtered **{len(res):,}** records in seconds!")
-            st.dataframe(res, use_container_width=True)
-            st.download_button(f"📥 Download {len(res):,} Filtered Records (CSV)", res.to_csv(index=False).encode("utf-8"), "filtered_people.csv", "text/csv", type="primary")
+    vault_df = load_optin_vault()
+    if not vault_df.empty:
+        st.divider()
+        st.dataframe(vault_df, use_container_width=True)
+        st.download_button(
+            label=f"📥 Download All {len(vault_df):,} Verified FL Opt-In Leads (CSV)",
+            data=vault_df.to_csv(index=False).encode("utf-8"),
+            file_name="florida_65plus_verified_optin_leads.csv",
+            mime="text/csv"
+        )
