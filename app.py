@@ -3,38 +3,55 @@ import duckdb
 import os
 from datetime import datetime
 from engine import (
-    DATA_DIR, NC_TOP_COUNTIES, OH_TOP_COUNTIES, get_all_nc_sources,
-    clean_phone, download_and_extract, query_nc_files, query_oh_files
+    DATA_DIR, NC_TOP_COUNTIES, OH_TOP_COUNTIES, FL_PUBLIC_FEEDS, get_all_nc_sources,
+    clean_phone, download_and_extract, query_nc_files, query_oh_files, query_fl_public_feed
 )
 
 st.set_page_config(page_title="US People Data Engine", layout="wide")
 
 st.title("🇺🇸 Compliant US People & Demographic Portal")
-st.caption("High-speed DuckDB engine • Filtered by State, Age Limit, City & Medicare Eligibility (65+)")
+st.caption("High-speed DuckDB engine • Filtered by State, Age Limit, City & Public Registries")
 
 with st.expander("⚖️ Built-In Compliance & Legitimate Use Guidelines", expanded=False):
     st.markdown(
-        "- **Permitted Use:** Public voter and demographic files are intended for lawful research, analytics, or permitted outreach in compliance with state law.\n"
-        "- **Telemarketing / DNC:** Any phone numbers exported from public records must be scrubbed against the **FTC National Do Not Call (DNC) Registry** before calling or texting.\n"
-        "- **Insurance Accuracy:** Ages **65+** are labeled strictly as **Medicare Eligible (Demographic)**. Never claim a specific private insurer (UnitedHealthcare/BCBS) without explicit consumer opt-in."
+        "- **Permitted Use:** Public demographic and state registry files are for lawful research, B2B/professional outreach, or permitted communications.\n"
+        "- **Telemarketing / DNC:** Scrub any phone numbers against the **FTC National Do Not Call (DNC) Registry** before placing outbound sales calls.\n"
+        "- **Insurance & Age Accuracy:** Ages **65+** in demographic tabs are labeled as **Medicare Eligible (Demographic)**. Never fabricate private insurance carriers."
     )
 
 with st.sidebar:
     st.header("1. Global Filters")
-    min_age = st.number_input("Minimum Age", min_value=18, max_value=110, value=65)
-    max_age = st.number_input("Maximum Age", min_value=18, max_value=110, value=85)
+    min_age = st.number_input("Minimum Age (NC/OH/Upload)", min_value=18, max_value=110, value=65)
+    max_age = st.number_input("Maximum Age (NC/OH/Upload)", min_value=18, max_value=110, value=85)
     city_filter = st.text_input("Filter by City (optional)", value="")
     only_with_phone = st.checkbox("Require Phone Number", value=True)
     format_phones = st.checkbox("Format Phones (XXX) XXX-XXXX", value=True)
     max_rows = st.number_input("Max Records to Extract", min_value=100, max_value=250000, value=10000, step=1000)
 
-tab1, tab2, tab3 = st.tabs([
-    "⚡ North Carolina (Live)",
-    "⚡ Ohio (Live)",
-    "🌴 Florida & Other States (Bulk File Filter)"
+tab1, tab2, tab3, tab4 = st.tabs([
+    "🌴 Florida (Live Public Registries)",
+    "⚡ North Carolina (Live Age + Phone)",
+    "⚡ Ohio (Live Age + Address)",
+    "📂 Custom State CSV Filter"
 ])
 
 with tab1:
+    st.info("Pulls live, 100% public **Florida State Registry (DBPR)** records with Name, FL City, Zip, Address & Public Phone—no file upload needed.")
+    fl_choice = st.selectbox("Select Live Florida Public Dataset", list(FL_PUBLIC_FEEDS.keys()))
+    if st.button("🌴 Extract Live Florida Contacts", type="primary"):
+        with st.spinner("Fetching live Florida public registry..."):
+            try:
+                cache_key = "fl_" + fl_choice.split("-")[1].strip().split()[0].lower()
+                df_fl_live = query_fl_public_feed(FL_PUBLIC_FEEDS[fl_choice], cache_key, city_filter, only_with_phone, max_rows)
+                if format_phones and not df_fl_live.empty:
+                    df_fl_live["phone_number"] = df_fl_live["phone_number"].apply(clean_phone)
+                st.success(f"Extracted **{len(df_fl_live):,}** live Florida records!")
+                st.dataframe(df_fl_live, use_container_width=True)
+                st.download_button(f"📥 Download {len(df_fl_live):,} FL Records (CSV)", df_fl_live.to_csv(index=False).encode("utf-8"), "florida_live_contacts.csv", "text/csv", type="primary")
+            except Exception as e:
+                st.error(f"Could not fetch live Florida feed: {e}")
+
+with tab2:
     all_nc = get_all_nc_sources()
     select_top = st.checkbox("Select All Top 10 Largest NC Counties", value=False)
     default_nc = list(NC_TOP_COUNTIES.keys()) if select_top else ["Wake County, NC (Raleigh)"]
@@ -62,7 +79,7 @@ with tab1:
                 st.dataframe(df, use_container_width=True)
                 st.download_button(f"📥 Download {len(df):,} NC Records (CSV)", df.to_csv(index=False).encode("utf-8"), f"nc_data_{min_age}_{max_age}.csv", "text/csv", type="primary")
 
-with tab2:
+with tab3:
     selected_oh = st.multiselect("Ohio Counties", list(OH_TOP_COUNTIES.keys()), default=["Franklin County, OH (Columbus)"])
     if st.button("⚡ Extract OH Contacts", type="primary"):
         if not selected_oh:
@@ -82,9 +99,9 @@ with tab2:
                 st.dataframe(df_oh, use_container_width=True)
                 st.download_button(f"📥 Download {len(df_oh):,} OH Records (CSV)", df_oh.to_csv(index=False).encode("utf-8"), f"oh_data_{min_age}_{max_age}.csv", "text/csv", type="primary")
 
-with tab3:
-    st.info("Upload any compliant Florida or US state CSV/TXT dataset to filter by **State (FL)**, **Age**, **City**, and **Phone/Email** in seconds.")
-    up_file = st.file_uploader("Upload Florida / State CSV or TXT File", type=["csv", "txt"])
+with tab4:
+    st.info("Upload any compliant US state CSV/TXT dataset to filter by **State**, **Age**, **City**, and **Phone/Email** in seconds.")
+    up_file = st.file_uploader("Upload State CSV or TXT File", type=["csv", "txt"])
     st_code = st.text_input("Filter by State Code (leave blank for all states)", value="FL")
 
     if up_file is not None:
@@ -108,7 +125,7 @@ with tab3:
             addr_c = st.selectbox("Address Column", ["(None)"] + cols, index=0)
             zip_c = st.selectbox("Zip Column", ["(None)"] + cols, index=0)
 
-        if st.button("⚡ Filter Florida / State File", type="primary"):
+        if st.button("⚡ Filter Uploaded File", type="primary"):
             yr = datetime.now().year
             s_expr = "'FL'" if state_c == "(None - Force FL)" else f"UPPER(TRIM({state_c}))"
             c_expr = "''" if city_c == "(None)" else city_c
