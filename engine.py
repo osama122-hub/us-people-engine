@@ -1,11 +1,10 @@
 import os
-import re
 import io
 import zipfile
 import requests
 import duckdb
 import pandas as pd
-from urllib.parse import urljoin, quote
+from urllib.parse import quote
 
 DATA_DIR = "data_cache"
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -13,7 +12,6 @@ os.makedirs(DATA_DIR, exist_ok=True)
 FL_DOR_PORTAL_URL = "https://" + ".".join(["floridarevenue", "com"]) + "/property/Pages/DataPortal.aspx"
 FL_DOR_DIR_BASE = "https://" + ".".join(["floridarevenue", "com"]) + "/property/dataportal/Documents/PTO%20Data%20Portal/Tax%20Roll%20Data%20Files/NAL/"
 
-# All 67 Official Florida Counties with FDOR County Codes
 FL_67_COUNTIES = {
     "Alachua": "11", "Baker": "12", "Bay": "13", "Bradford": "14", "Brevard": "15",
     "Broward": "16", "Calhoun": "17", "Charlotte": "18", "Citrus": "19", "Clay": "20",
@@ -32,7 +30,6 @@ FL_67_COUNTIES = {
 }
 
 def fetch_fl_county_nal_from_dor(county_name: str, roll_year: str = "2025") -> str:
-    """Attempts direct zero-login download of a county's NAL tax roll ZIP from Florida DOR."""
     code = FL_67_COUNTIES.get(county_name, "")
     cache_csv = os.path.join(DATA_DIR, f"fl_nal_{county_name.lower().replace(' ', '_')}_{roll_year}.csv")
     if os.path.exists(cache_csv):
@@ -43,7 +40,6 @@ def fetch_fl_county_nal_from_dor(county_name: str, roll_year: str = "2025") -> s
         "Accept": "*/*"
     }
 
-    # Try standard FDOR NAL naming patterns across Final and Preliminary folders
     clean_cname = county_name.replace("Miami-Dade", "Dade")
     candidate_urls = [
         f"{FL_DOR_DIR_BASE}{roll_year}%20Final/{quote(f'{clean_cname} {code} Final NAL {roll_year}.zip')}",
@@ -67,11 +63,10 @@ def fetch_fl_county_nal_from_dor(county_name: str, roll_year: str = "2025") -> s
 
     raise RuntimeError(
         f"FDOR direct link for {county_name} ({roll_year}) was not matched automatically ({last_err or 'HTTP 403/404'}). "
-        f"Download the county ZIP directly from {FL_DOR_PORTAL_URL} and drop it in the uploader below."
+        f"Download the county ZIP directly from {FL_DOR_PORTAL_URL} and drop it in Option 2 below."
     )
 
 def process_fl_property_roll(file_path: str, city_filter: str, only_senior_65: bool, max_rows: int) -> pd.DataFrame:
-    """Queries Florida DOR NAL property tax CSV in DuckDB with Age 65+ Senior Exemption filtering."""
     con = duckdb.connect()
     sample = con.execute(f"SELECT * FROM read_csv_auto('{file_path}', ignore_errors=true, all_varchar=true) LIMIT 1").df()
     cols_upper = {c.upper(): c for c in sample.columns}
@@ -82,7 +77,6 @@ def process_fl_property_roll(file_path: str, city_filter: str, only_senior_65: b
     state_col = cols_upper.get("OWN_STATE", "'FL'")
     zip_col = cols_upper.get("OWN_ZIPCD", "''")
 
-    # Florida Senior Citizen Homestead Exemption (Age 65+) is recorded in EXMPT_02 / EXMPT_03
     senior_cols = [cols_upper[c] for c in ["EXMPT_02", "EXMPT_03", "SENIOR_EXMPT"] if c in cols_upper]
     if senior_cols:
         conds = " OR ".join([f"TRY_CAST({c} AS DOUBLE) > 0" for c in senior_cols])
