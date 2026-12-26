@@ -116,54 +116,63 @@ def query_oh_files(file_paths: list, min_age: int, max_age: int, city_filter: st
     con.close()
     return df
 
+NPI_API = "https://npiregistry." + ".".join(["cms", "hhs", "gov"]) + "/api/"
+
 FL_PUBLIC_FEEDS = {
-    "Florida Medicare-Enrolled Clinicians & Doctors (Official CMS API)": "https://cms.gov",
+    "Florida Individual Healthcare & Medical Professionals (Official Federal NPI Registry)": NPI_API,
 }
 
 def query_fl_public_feed(url: str, cache_name: str, city_filter: str, only_phone: bool, max_rows: int) -> pd.DataFrame:
     rows = []
-    limit_per_call = 500
-    offset = 0
-    headers = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
+    skip = 0
+    headers = {"User-Agent": "Mozilla/5.0"}
 
-    while len(rows) < max_rows:
-        conditions = [{"property": "state", "value": "FL", "operator": "="}]
-        if city_filter.strip():
-            conditions.append({"property": "citytown", "value": f"%{city_filter.strip().upper()}%", "operator": "LIKE"})
-
-        payload = {
-            "conditions": conditions,
-            "limit": min(limit_per_call, max_rows - len(rows)),
-            "offset": offset
+    while len(rows) < max_rows and skip <= 1000:
+        params = {
+            "version": "2.1",
+            "state": "FL",
+            "enumeration_type": "NPI-1",
+            "limit": 200,
+            "skip": skip
         }
-        resp = requests.post(url, json=payload, headers=headers, timeout=60)
+        if city_filter.strip():
+            params["city"] = city_filter.strip().upper()
+
+        resp = requests.get(NPI_API, params=params, headers=headers, timeout=60)
         resp.raise_for_status()
-        batch = resp.json().get("results", [])
-        if not batch:
+        results = resp.json().get("results", [])
+        if not results:
             break
-        rows.extend(batch)
-        offset += len(batch)
+
+        for r in results:
+            basic = r.get("basic", {})
+            addrs = r.get("addresses", [])
+            loc = next((a for a in addrs if a.get("address_purpose") == "LOCATION"), addrs[0] if addrs else {})
+            taxes = r.get("taxonomies", [])
+            spec = taxes[0].get("desc", "") if taxes else ""
+
+            full_name = f"{basic.get('first_name', '')} {basic.get('middle_name', '')} {basic.get('last_name', '')}".replace("  ", " ").strip()
+            phone = loc.get("telephone_number", "")
+
+            if only_phone and len(re.sub(r"\D", "", str(phone))) < 10:
+                continue
+
+            rows.append({
+                "full_name": full_name,
+                "credential": basic.get("credential", ""),
+                "specialty": spec,
+                "state": "FL",
+                "city": loc.get("city", ""),
+                "zip_code": str(loc.get("postal_code", ""))[:5],
+                "street_address": loc.get("address_1", ""),
+                "phone_number": phone,
+                "compliance_notice": "Official Federal CMS/NPI Public Registry (Legitimate Public Record)"
+            })
+            if len(rows) >= max_rows:
+                break
+
+        skip += 200
 
     if not rows:
         return pd.DataFrame()
-
-    raw_df = pd.DataFrame(rows)
-    out = pd.DataFrame()
-    out["full_name"] = (
-        raw_df.get("provider_first_name", "").fillna("") + " " +
-        raw_df.get("provider_middle_name", "").fillna("") + " " +
-        raw_df.get("provider_last_name", "").fillna("")
-    ).str.replace(r"\s+", " ", regex=True).str.strip()
-    out["specialty"] = raw_df.get("pri_spec", "").fillna("")
-    out["state"] = "FL"
-    out["city"] = raw_df.get("citytown", "").fillna("")
-    out["zip_code"] = raw_df.get("zip_code", "").fillna("")
-    out["street_address"] = raw_df.get("adr_ln_1", "").fillna("")
-    out["phone_number"] = raw_df.get("telephone_number", "").fillna("")
-    out["compliance_notice"] = "Official Federal CMS Public Registry (Legitimate B2B/Directory Record)"
-
-    if only_phone:
-        out = out[out["phone_number"].str.strip().str.len() >= 10]
-
-    return out.drop_duplicates().head(max_rows).reset_index(drop=True)
-
+    return pd.DataFrame(rows).drop_duplicates().head(max_rows).reset_index(drop=True)
