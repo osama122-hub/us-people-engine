@@ -10,25 +10,25 @@ DATA_DIR = "data_cache"
 os.makedirs(DATA_DIR, exist_ok=True)
 
 FL_DOR_PORTAL_URL = "https://" + ".".join(["floridarevenue", "com"]) + "/property/Pages/DataPortal.aspx"
-DATAGOV_API = "https://opendata." + ".".join(["arcgis", "com"]) + "/api/v3/datasets"
+DATAGOV_API = "https://hub." + ".".join(["arcgis", "com"]) + "/api/search/v1/collections/all/items"
 
 def search_datagov_florida(query: str, rows: int = 15) -> list:
     headers = {"User-Agent": "Mozilla/5.0"}
     params = {
         "q": f"Florida {query}".strip(),
-        "page[size]": rows
+        "limit": rows
     }
     resp = requests.get(DATAGOV_API, params=params, headers=headers, timeout=30)
     resp.raise_for_status()
-    items = resp.json().get("data", [])
+    features = resp.json().get("features", [])
     datasets = []
-    for item in items:
-        attr = item.get("attributes", {})
-        item_id = item.get("id", "")
-        title = attr.get("name", "Florida Open Dataset")
-        org = attr.get("orgName", "Florida Public Agency")
+    for feat in features:
+        props = feat.get("properties", {})
+        item_id = feat.get("id", "")
+        title = props.get("title", "Florida Open Dataset")
+        org = props.get("source", "Florida Public Agency")
         if item_id:
-            csv_url = "https://opendata." + ".".join(["arcgis", "com"]) + f"/api/v3/datasets/{item_id}/downloads/data?format=csv&spatialRefId=4326"
+            csv_url = "https://hub." + ".".join(["arcgis", "com"]) + f"/api/download/v1/items/{item_id}/csv?layers=0"
             datasets.append({
                 "title": title,
                 "organization": org,
