@@ -117,37 +117,53 @@ def query_oh_files(file_paths: list, min_age: int, max_age: int, city_filter: st
     return df
 
 FL_PUBLIC_FEEDS = {
-    "Florida DBPR - Licensed Real Estate & Professionals (Public Feed)": "https://myfloridalicense.com",
-    "Florida DBPR - Construction & Contractors (Public Feed)": "https://myfloridalicense.com",
-    "Florida DBPR - Cosmetology & Personal Care (Public Feed)": "https://myfloridalicense.com",
+    "Florida Medicare-Enrolled Clinicians & Doctors (Official CMS API)": "https://cms.gov",
 }
 
 def query_fl_public_feed(url: str, cache_name: str, city_filter: str, only_phone: bool, max_rows: int) -> pd.DataFrame:
-    fp = download_and_extract(url, cache_name)
-    con = duckdb.connect()
-    raw_df = con.execute(f"SELECT * FROM read_csv_auto('{fp}', ignore_errors=true, all_varchar=true) LIMIT 1").df()
-    cols = [c.upper() for c in raw_df.columns]
-    
-    # Map standard FL DBPR columns dynamically
-    name_col = raw_df.columns[2] if len(raw_df.columns) > 2 else raw_df.columns[0]
-    addr_col = raw_df.columns[4] if len(raw_df.columns) > 4 else "''"
-    city_col = raw_df.columns[6] if len(raw_df.columns) > 6 else "''"
-    state_col = raw_df.columns[7] if len(raw_df.columns) > 7 else "'FL'"
-    zip_col = raw_df.columns[8] if len(raw_df.columns) > 8 else "''"
-    phone_col = raw_df.columns[10] if len(raw_df.columns) > 10 else "''"
+    rows = []
+    limit_per_call = 500
+    offset = 0
+    headers = {"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
 
-    ct_sql = f"AND UPPER(TRIM(city)) LIKE '%{city_filter.strip().upper()}%'" if city_filter.strip() else ""
-    ph_sql = "AND phone_number IS NOT NULL AND LENGTH(TRIM(phone_number)) >= 10" if only_phone else ""
+    while len(rows) < max_rows:
+        conditions = [{"property": "state", "value": "FL", "operator": "="}]
+        if city_filter.strip():
+            conditions.append({"property": "citytown", "value": f"%{city_filter.strip().upper()}%", "operator": "LIKE"})
 
-    q = (
-        f"SELECT DISTINCT * FROM ("
-        f"SELECT TRIM({name_col}) AS full_name, 'FL' AS state, TRIM({city_col}) AS city, "
-        f"TRIM({zip_col}) AS zip_code, TRIM({addr_col}) AS street_address, TRIM({phone_col}) AS phone_number, "
-        f"'Florida Public DBPR Registry (Compliant Public Record)' AS compliance_notice "
-        f"FROM read_csv_auto('{fp}', ignore_errors=true, all_varchar=true) "
-        f"WHERE UPPER(TRIM({state_col})) = 'FL'"
-        f") WHERE full_name IS NOT NULL AND full_name <> '' {ct_sql} {ph_sql} LIMIT {max_rows}"
-    )
-    df = con.execute(q).df()
-    con.close()
-    return df
+        payload = {
+            "conditions": conditions,
+            "limit": min(limit_per_call, max_rows - len(rows)),
+            "offset": offset
+        }
+        resp = requests.post(url, json=payload, headers=headers, timeout=60)
+        resp.raise_for_status()
+        batch = resp.json().get("results", [])
+        if not batch:
+            break
+        rows.extend(batch)
+        offset += len(batch)
+
+    if not rows:
+        return pd.DataFrame()
+
+    raw_df = pd.DataFrame(rows)
+    out = pd.DataFrame()
+    out["full_name"] = (
+        raw_df.get("provider_first_name", "").fillna("") + " " +
+        raw_df.get("provider_middle_name", "").fillna("") + " " +
+        raw_df.get("provider_last_name", "").fillna("")
+    ).str.replace(r"\s+", " ", regex=True).str.strip()
+    out["specialty"] = raw_df.get("pri_spec", "").fillna("")
+    out["state"] = "FL"
+    out["city"] = raw_df.get("citytown", "").fillna("")
+    out["zip_code"] = raw_df.get("zip_code", "").fillna("")
+    out["street_address"] = raw_df.get("adr_ln_1", "").fillna("")
+    out["phone_number"] = raw_df.get("telephone_number", "").fillna("")
+    out["compliance_notice"] = "Official Federal CMS Public Registry (Legitimate B2B/Directory Record)"
+
+    if only_phone:
+        out = out[out["phone_number"].str.strip().str.len() >= 10]
+
+    return out.drop_duplicates().head(max_rows).reset_index(drop=True)
+
