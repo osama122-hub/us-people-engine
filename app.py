@@ -1,120 +1,140 @@
 import os
 import duckdb
 import streamlit as st
-from datetime import datetime
-from engine import DATA_DIR, clean_phone, process_florida_file, save_optin_record, load_optin_vault
+from engine import (
+    DATA_DIR, FL_DOR_PORTAL_URL,
+    search_datagov_florida, search_archive_florida, fetch_archive_csv_files,
+    download_public_csv, process_fl_property_roll
+)
 
-st.set_page_config(page_title="Florida 65+ People Data Portal", layout="wide")
+st.set_page_config(page_title="Florida Open Public Data Portal", layout="wide")
 
-st.title("🌴 Florida 65+ People & Contact Portal")
-st.caption("Dedicated Florida (`FL`) & Age `65+` high-speed processor and opt-in lead vault")
+st.title("🌴 Florida Open Public Data & Demographic Portal")
+st.caption("Powered by Florida Dept. of Revenue Property Rolls, Data.gov Open API & Internet Archive Public Datasets")
 
 with st.sidebar:
-    st.header("🔒 Locked Target Filters")
+    st.header("1. Florida Target Filters")
     st.text_input("Target State", value="FL (Florida)", disabled=True)
-    min_age = st.number_input("Minimum Age", min_value=65, max_value=110, value=65)
-    max_age = st.number_input("Maximum Age", min_value=65, max_value=110, value=95)
     city_filter = st.text_input("Filter by Florida City (optional)", value="")
-    only_phone = st.checkbox("Require Valid 10-Digit Phone", value=True)
-    max_rows = st.number_input("Max Export Rows", min_value=100, max_value=500000, value=25000, step=1000)
+    only_senior_65 = st.checkbox("Filter Senior Homestead Exemption (Age 65+)", value=True)
+    max_rows = st.number_input("Max Records to Extract", min_value=100, max_value=250000, value=10000, step=1000)
 
-tab1, tab2 = st.tabs([
-    "⚡ Florida 65+ Bulk Dataset Engine (CSV / Voter Extract)",
-    "📋 Florida 65+ Live Opt-In Capture & Vault"
+tab1, tab2, tab3 = st.tabs([
+    "🏠 Florida Property Rolls (65+ Senior Homeowners)",
+    "🏛️ Data.gov Live Florida Search",
+    "📚 Internet Archive Public Datasets"
 ])
 
+# TAB 1: FLORIDA DEPT OF REVENUE PROPERTY TAX ROLLS
 with tab1:
-    st.info("Upload your **Florida Division of Elections Extract** or **Licensed Florida Consumer CSV** to extract verified **FL + Age 65+** contacts in under 1 second.")
-    up_file = st.file_uploader("Upload Florida Dataset (.csv or .txt)", type=["csv", "txt"])
+    st.info(
+        f"Florida counties publish free, open-access **NAL Property Tax Rolls** on the official "
+        f"[Florida Department of Revenue Data Portal]({FL_DOR_PORTAL_URL}). "
+        f"Upload any county NAL CSV/ZIP file below—our DuckDB engine automatically extracts **Florida Homeowners** "
+        f"and filters for **Florida's Age 65+ Senior Homestead Exemption**."
+    )
+    dor_file = st.file_uploader("Upload Florida County NAL Property Roll (.csv, .txt, or .zip)", type=["csv", "txt", "zip"])
 
-    if up_file is not None:
-        t_path = os.path.join(DATA_DIR, up_file.name)
-        with open(t_path, "wb") as f:
-            f.write(up_file.getbuffer())
+    if dor_file is not None:
+        raw_path = os.path.join(DATA_DIR, dor_file.name)
+        with open(raw_path, "wb") as f:
+            f.write(dor_file.getbuffer())
 
-        con = duckdb.connect()
-        cols = list(con.execute(f"SELECT * FROM read_csv_auto('{t_path}', ignore_errors=true, all_varchar=true) LIMIT 1").df().columns)
-        con.close()
+        # If user uploaded a ZIP from FL DOR, unpack it first
+        if dor_file.name.lower().endswith(".zip"):
+            import zipfile
+            with zipfile.ZipFile(raw_path, "r") as zf:
+                inner = [m for m in zf.namelist() if m.lower().endswith((".csv", ".txt"))][0]
+                extracted_path = os.path.join(DATA_DIR, inner)
+                with open(extracted_path, "wb") as out_f:
+                    out_f.write(zf.read(inner))
+                raw_path = extracted_path
 
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            first_c = st.selectbox("First Name / Full Name", cols, index=0)
-            last_c = st.selectbox("Last Name (optional)", ["(None)"] + cols, index=0)
-        with c2:
-            dob_c = st.selectbox("Birth Date / Birth Year / Age", cols, index=min(1, len(cols) - 1))
-            state_c = st.selectbox("State Column", ["(Force FL)"] + cols, index=0)
-        with c3:
-            phone_c = st.selectbox("Phone Column", ["(None)"] + cols, index=0)
-            email_c = st.selectbox("Email Column", ["(None)"] + cols, index=0)
-        with c4:
-            city_c = st.selectbox("City Column", ["(None)"] + cols, index=0)
-            zip_c = st.selectbox("Zip Code Column", ["(None)"] + cols, index=0)
-        addr_c = st.selectbox("Street Address Column", ["(None)"] + cols, index=0)
-
-        if st.button("🌴 Extract Florida 65+ Contacts", type="primary"):
-            col_map = {
-                "first_name": first_c, "last_name": last_c, "dob_or_age": dob_c,
-                "state": state_c, "city": city_c, "zip": zip_c,
-                "address": addr_c, "phone": phone_c, "email": email_c
-            }
-            with st.spinner("Filtering Florida 65+ records with DuckDB..."):
-                df_fl = process_florida_file(t_path, col_map, min_age, max_age, city_filter, only_phone, max_rows)
-
-            if not df_fl.empty and "phone_number" in df_fl.columns:
-                df_fl["phone_number"] = df_fl["phone_number"].apply(clean_phone)
-
-            st.success(f"Extracted **{len(df_fl):,}** verified **Florida (FL) • Age {min_age}–{max_age}** contacts!")
-            st.dataframe(df_fl, use_container_width=True)
+        if st.button("🏠 Extract Florida Property Owners", type="primary"):
+            with st.spinner("Processing Florida property roll in DuckDB..."):
+                df_dor = process_fl_property_roll(raw_path, city_filter, only_senior_65, max_rows)
+            st.success(f"Extracted **{len(df_dor):,}** Florida homeowner records!")
+            st.dataframe(df_dor, use_container_width=True)
             st.download_button(
-                label=f"📥 Download {len(df_fl):,} Florida 65+ Contacts (CSV)",
-                data=df_fl.to_csv(index=False).encode("utf-8"),
-                file_name=f"florida_65plus_contacts_{len(df_fl)}.csv",
+                label=f"📥 Download {len(df_dor):,} FL Property Records (CSV)",
+                data=df_dor.to_csv(index=False).encode("utf-8"),
+                file_name="florida_property_owners.csv",
                 mime="text/csv",
                 type="primary"
             )
 
+# TAB 2: DATA.GOV LIVE FLORIDA SEARCH
 with tab2:
-    st.subheader("Florida 65+ Opt-In Benefit & Coverage Intake")
-    st.caption("100% TCPA/HIPAA-compliant voluntary capture for Florida seniors (Medicare, UnitedHealthcare, Blue Cross Blue Shield)")
+    st.info("Search **Data.gov** live for open-access federal & Florida CSV datasets and load them directly into DuckDB.")
+    dg_query = st.text_input("Search Data.gov Florida Datasets", value="Senior Population Demographics")
+    if st.button("🔍 Search Data.gov", type="primary"):
+        with st.spinner("Querying Data.gov Open API..."):
+            try:
+                st.session_state["dg_results"] = search_datagov_florida(dg_query)
+            except Exception as e:
+                st.error(f"Data.gov search error: {e}")
 
-    with st.form("fl_optin_form", clear_on_submit=True):
-        f1, f2 = st.columns(2)
-        with f1:
-            in_name = st.text_input("Full Name *")
-            in_age = st.number_input("Age *", min_value=65, max_value=110, value=68)
-            in_city = st.text_input("Florida City *")
-            in_zip = st.text_input("Florida Zip Code *")
-        with f2:
-            in_phone = st.text_input("Best Phone Number *")
-            in_email = st.text_input("Email Address")
-            in_carrier = st.selectbox("Current Insurance Provider *", ["Medicare", "UnitedHealthcare", "Blue Cross Blue Shield", "Other / Uninsured"])
-            consent = st.checkbox("I am a Florida resident aged 65+ and consent to be contacted regarding my coverage options. *")
+    dg_results = st.session_state.get("dg_results", [])
+    if dg_results:
+        titles = [f"{r['title']} ({r['organization']})" for r in dg_results]
+        picked_idx = st.selectbox("Select a Public Dataset to Load", range(len(titles)), format_func=lambda i: titles[i])
+        chosen = dg_results[picked_idx]
+        st.caption(f"Direct Public CSV URL: `{chosen['csv_url']}`")
 
-        submitted = st.form_submit_button("✅ Save Verified Florida 65+ Lead", type="primary")
-        if submitted:
-            if not in_name.strip() or not in_phone.strip() or not consent:
-                st.error("Please complete Name, Phone Number, and the Consent checkbox.")
-            else:
-                total = save_optin_record({
-                    "full_name": in_name.strip(),
-                    "age": str(in_age),
-                    "state": "FL",
-                    "city": in_city.strip().title(),
-                    "zip_code": in_zip.strip(),
-                    "phone_number": clean_phone(in_phone),
-                    "email": in_email.strip().lower(),
-                    "insurance_provider": in_carrier,
-                    "consent_timestamp_utc": datetime.utcnow().isoformat()
-                })
-                st.success(f"Saved! Total verified Florida 65+ opt-in leads in vault: **{total:,}**")
+        if st.button("⚡ Download & Filter Selected Data.gov CSV"):
+            with st.spinner("Downloading & querying public CSV..."):
+                try:
+                    csv_path = download_public_csv(chosen["csv_url"], f"datagov_{picked_idx}")
+                    con = duckdb.connect()
+                    df_dg = con.execute(f"SELECT * FROM read_csv_auto('{csv_path}', ignore_errors=true, all_varchar=true) LIMIT {max_rows}").df()
+                    con.close()
+                    st.success(f"Loaded **{len(df_dg):,}** rows from Data.gov!")
+                    st.dataframe(df_dg, use_container_width=True)
+                    st.download_button(
+                        label=f"📥 Download {len(df_dg):,} Rows (CSV)",
+                        data=df_dg.to_csv(index=False).encode("utf-8"),
+                        file_name="datagov_florida_export.csv",
+                        mime="text/csv"
+                    )
+                except Exception as e:
+                    st.error(f"Could not parse remote CSV: {e}")
 
-    vault_df = load_optin_vault()
-    if not vault_df.empty:
-        st.divider()
-        st.dataframe(vault_df, use_container_width=True)
-        st.download_button(
-            label=f"📥 Download All {len(vault_df):,} Verified FL Opt-In Leads (CSV)",
-            data=vault_df.to_csv(index=False).encode("utf-8"),
-            file_name="florida_65plus_verified_optin_leads.csv",
-            mime="text/csv"
-        )
+# TAB 3: INTERNET ARCHIVE PUBLIC DATASETS
+with tab3:
+    st.info("Search **Internet Archive** for public-domain historical Florida CSV datasets (avoid restricted voter rolls).")
+    ia_query = st.text_input("Search Internet Archive Public Datasets", value="directory OR business OR demographics")
+    if st.button("🔍 Search Internet Archive", type="primary"):
+        with st.spinner("Searching Internet Archive..."):
+            try:
+                st.session_state["ia_results"] = search_archive_florida(ia_query)
+            except Exception as e:
+                st.error(f"Internet Archive search error: {e}")
+
+    ia_results = st.session_state.get("ia_results", [])
+    if ia_results:
+        ia_labels = [f"{r['title']} ({r['date']})" for r in ia_results]
+        ia_idx = st.selectbox("Select an Archive Collection", range(len(ia_labels)), format_func=lambda i: ia_labels[i])
+        chosen_ia = ia_results[ia_idx]
+        st.markdown(f"[View Original Archive Record]({chosen_ia['details_url']})")
+
+        if st.button("⚡ Fetch & Load CSV from Archive"):
+            with st.spinner("Checking Archive item for CSV files..."):
+                try:
+                    csv_links = fetch_archive_csv_files(chosen_ia["identifier"])
+                    if not csv_links:
+                        st.warning("No direct CSV file inside this archive item—try another item.")
+                    else:
+                        csv_path = download_public_csv(csv_links[0], f"ia_{chosen_ia['identifier']}")
+                        con = duckdb.connect()
+                        df_ia = con.execute(f"SELECT * FROM read_csv_auto('{csv_path}', ignore_errors=true, all_varchar=true) LIMIT {max_rows}").df()
+                        con.close()
+                        st.success(f"Loaded **{len(df_ia):,}** rows from Internet Archive!")
+                        st.dataframe(df_ia, use_container_width=True)
+                        st.download_button(
+                            label=f"📥 Download {len(df_ia):,} Archive Rows (CSV)",
+                            data=df_ia.to_csv(index=False).encode("utf-8"),
+                            file_name="archive_florida_export.csv",
+                            mime="text/csv"
+                        )
+                except Exception as e:
+                    st.error(f"Archive load error: {e}")
