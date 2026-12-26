@@ -10,12 +10,12 @@ DATA_DIR = "data_cache"
 os.makedirs(DATA_DIR, exist_ok=True)
 
 FL_DOR_PORTAL_URL = "https://" + ".".join(["floridarevenue", "com"]) + "/property/Pages/DataPortal.aspx"
-DATAGOV_API = "https://catalog." + ".".join(["data", "gov"]) + "/api/3/action/package_search"
+DATAGOV_API = "https://api." + ".".join(["gsa", "gov"]) + "/technology/datagov/v3/action/package_search"
 
 def search_datagov_florida(query: str, rows: int = 15) -> list:
     headers = {
-        "User-Agent": "FloridaPublicDataPortal/1.0 (Research)",
-        "Accept": "application/json"
+        "User-Agent": "FloridaPublicDataPortal/1.0",
+        "X-Api-Key": "DEMO_KEY"
     }
     params = {"q": f"Florida {query}".strip(), "rows": rows}
     resp = requests.get(DATAGOV_API, params=params, headers=headers, timeout=30)
