@@ -12,6 +12,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 NC_HOST = "https://" + ".".join(["s3", "amazonaws", "com"]) + "/dl." + ".".join(["ncsbe", "gov"]) + "/data"
 OH_HOST = "https://www6." + ".".join(["ohiosos", "gov"]) + "/ords/f?p=VOTERFTP:DOWNLOAD::FILE:NO:2:P2_PRODUCT_NUMBER:"
+NPI_API = "https://npiregistry." + ".".join(["cms", "hhs", "gov"]) + "/api/"
 
 NC_TOP_COUNTIES = {
     "Wake County, NC (Raleigh)": f"{NC_HOST}/ncvoter92.zip",
@@ -43,6 +44,16 @@ OH_TOP_COUNTIES = {
     "Montgomery County, OH (Dayton)": f"{OH_HOST}57",
     "Lucas County, OH (Toledo)": f"{OH_HOST}48",
 }
+
+FL_PUBLIC_FEEDS = {
+    "Florida Individual Healthcare & Medical Professionals (Official Federal NPI Registry)": NPI_API,
+}
+
+FL_CITIES_BULK = [
+    "MIAMI", "ORLANDO", "TAMPA", "JACKSONVILLE", "FORT LAUDERDALE",
+    "WEST PALM BEACH", "ST PETERSBURG", "SARASOTA", "NAPLES", "TALLAHASSEE",
+    "BOCA RATON", "CLEARWATER", "FORT MYERS", "GAINESVILLE", "PENSACOLA"
+]
 
 def clean_phone(val: str) -> str:
     if not val:
@@ -116,26 +127,16 @@ def query_oh_files(file_paths: list, min_age: int, max_age: int, city_filter: st
     con.close()
     return df
 
-NPI_API = "https://npiregistry." + ".".join(["cms", "hhs", "gov"]) + "/api/"
-
-FL_PUBLIC_FEEDS = {
-    "Florida Individual Healthcare & Medical Professionals (Official Federal NPI Registry)": NPI_API,
-}
-
 def query_fl_public_feed(url: str, cache_name: str, city_filter: str, only_phone: bool, max_rows: int) -> pd.DataFrame:
     rows = []
-    skip = 0
     headers = {"User-Agent": "Mozilla/5.0"}
+    target_cities = [city_filter.strip().upper()] if city_filter.strip() else FL_CITIES_BULK
 
-    while len(rows) < max_rows and skip <= 1000:
-        params = {
-            "version": "2.1",
-            "state": "FL",
-            "enumeration_type": "NPI-1",
-            "limit": 200,
-            "skip": skip
-        }
-        if city_filter.strip():
+    for city_name in target_cities:
+        if len(rows) >= max_rows:
+            break
+        skip = 0
+        while len(rows) < max_rows and skip <= 1000:
             params = {
                 "version": "2.1",
                 "country_code": "US",
@@ -145,36 +146,39 @@ def query_fl_public_feed(url: str, cache_name: str, city_filter: str, only_phone
                 "limit": 200,
                 "skip": skip
             }
-
-
-        for r in results:
-            basic = r.get("basic", {})
-            addrs = r.get("addresses", [])
-            loc = next((a for a in addrs if a.get("address_purpose") == "LOCATION"), addrs[0] if addrs else {})
-            taxes = r.get("taxonomies", [])
-            spec = taxes[0].get("desc", "") if taxes else ""
-
-            full_name = f"{basic.get('first_name', '')} {basic.get('middle_name', '')} {basic.get('last_name', '')}".replace("  ", " ").strip()
-            phone = loc.get("telephone_number", "")
-
-            if only_phone and len(re.sub(r"\D", "", str(phone))) < 10:
-                continue
-
-            rows.append({
-                "full_name": full_name,
-                "credential": basic.get("credential", ""),
-                "specialty": spec,
-                "state": "FL",
-                "city": loc.get("city", ""),
-                "zip_code": str(loc.get("postal_code", ""))[:5],
-                "street_address": loc.get("address_1", ""),
-                "phone_number": phone,
-                "compliance_notice": "Official Federal CMS/NPI Public Registry (Legitimate Public Record)"
-            })
-            if len(rows) >= max_rows:
+            resp = requests.get(NPI_API, params=params, headers=headers, timeout=60)
+            resp.raise_for_status()
+            results = resp.json().get("results", [])
+            if not results:
                 break
 
-        skip += 200
+            for r in results:
+                basic = r.get("basic", {})
+                addrs = r.get("addresses", [])
+                loc = next((a for a in addrs if a.get("address_purpose") == "LOCATION"), addrs[0] if addrs else {})
+                taxes = r.get("taxonomies", [])
+                spec = taxes[0].get("desc", "") if taxes else ""
+
+                full_name = f"{basic.get('first_name', '')} {basic.get('middle_name', '')} {basic.get('last_name', '')}".replace("  ", " ").strip()
+                phone = loc.get("telephone_number", "")
+
+                if only_phone and len(re.sub(r"\D", "", str(phone))) < 10:
+                    continue
+
+                rows.append({
+                    "full_name": full_name,
+                    "credential": basic.get("credential", ""),
+                    "specialty": spec,
+                    "state": "FL",
+                    "city": loc.get("city", ""),
+                    "zip_code": str(loc.get("postal_code", ""))[:5],
+                    "street_address": loc.get("address_1", ""),
+                    "phone_number": phone,
+                    "compliance_notice": "Official Federal CMS/NPI Public Registry (Legitimate Public Record)"
+                })
+                if len(rows) >= max_rows:
+                    break
+            skip += 200
 
     if not rows:
         return pd.DataFrame()
