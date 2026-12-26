@@ -1,185 +1,192 @@
-import duckdb
-import pandas as pd
-import requests
-import zipfile
-import io
-import os
 import re
+import time
+import requests
+import pandas as pd
+import duckdb
+from bs4 import BeautifulSoup
+from ddgs import DDGS
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse, urljoin
 from datetime import datetime
 
-DATA_DIR = "data_cache"
-os.makedirs(DATA_DIR, exist_ok=True)
+EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+PHONE_REGEX = re.compile(r"(?:\+?1[-.\s]?)?\(?([2-9][0-9]{2})\)?[-.\s]?([2-9][0-9]{2})[-.\s]?([0-9]{4})")
 
-NC_HOST = "https://" + ".".join(["s3", "amazonaws", "com"]) + "/dl." + ".".join(["ncsbe", "gov"]) + "/data"
-OH_HOST = "https://www6." + ".".join(["ohiosos", "gov"]) + "/ords/f?p=VOTERFTP:DOWNLOAD::FILE:NO:2:P2_PRODUCT_NUMBER:"
-NPI_API = "https://npiregistry." + ".".join(["cms", "hhs", "gov"]) + "/api/"
-
-NC_TOP_COUNTIES = {
-    "Wake County, NC (Raleigh)": f"{NC_HOST}/ncvoter92.zip",
-    "Mecklenburg County, NC (Charlotte)": f"{NC_HOST}/ncvoter60.zip",
-    "Guilford County, NC (Greensboro)": f"{NC_HOST}/ncvoter41.zip",
-    "Forsyth County, NC (Winston-Salem)": f"{NC_HOST}/ncvoter34.zip",
-    "Cumberland County, NC (Fayetteville)": f"{NC_HOST}/ncvoter26.zip",
-    "Durham County, NC (Durham)": f"{NC_HOST}/ncvoter32.zip",
-    "Buncombe County, NC (Asheville)": f"{NC_HOST}/ncvoter11.zip",
-    "Union County, NC (Monroe)": f"{NC_HOST}/ncvoter90.zip",
-    "New Hanover County, NC (Wilmington)": f"{NC_HOST}/ncvoter65.zip",
-    "Gaston County, NC (Gastonia)": f"{NC_HOST}/ncvoter36.zip",
-}
-
-def get_all_nc_sources() -> dict:
-    sources = dict(NC_TOP_COUNTIES)
-    existing = set(NC_TOP_COUNTIES.values())
-    for cid in range(1, 101):
-        url = f"{NC_HOST}/ncvoter{cid}.zip"
-        if url not in existing:
-            sources[f"NC County #{cid:03d}"] = url
-    return sources
-
-OH_TOP_COUNTIES = {
-    "Franklin County, OH (Columbus)": f"{OH_HOST}25",
-    "Cuyahoga County, OH (Cleveland)": f"{OH_HOST}18",
-    "Hamilton County, OH (Cincinnati)": f"{OH_HOST}31",
-    "Summit County, OH (Akron)": f"{OH_HOST}77",
-    "Montgomery County, OH (Dayton)": f"{OH_HOST}57",
-    "Lucas County, OH (Toledo)": f"{OH_HOST}48",
-}
-
-FL_PUBLIC_FEEDS = {
-    "Florida Individual Healthcare & Medical Professionals (Official Federal NPI Registry)": NPI_API,
-}
-
-FL_CITIES_BULK = [
-    "MIAMI", "ORLANDO", "TAMPA", "JACKSONVILLE", "FORT LAUDERDALE",
-    "WEST PALM BEACH", "ST PETERSBURG", "SARASOTA", "NAPLES", "TALLAHASSEE",
-    "BOCA RATON", "CLEARWATER", "FORT MYERS", "GAINESVILLE", "PENSACOLA"
+ROLE_KEYWORDS = [
+    "Founder", "Co-Founder", "Owner", "CEO", "Chief Executive Officer",
+    "President", "Managing Partner", "Principal", "Director"
 ]
 
-def clean_phone(val: str) -> str:
-    if not val:
+def clean_phone(text: str) -> str:
+    if not text:
         return ""
-    digits = re.sub(r"\D", "", str(val))
-    if len(digits) == 11 and digits.startswith("1"):
-        digits = digits[1:]
-    if len(digits) == 10:
-        return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
-    return digits
+    m = PHONE_REGEX.search(str(text))
+    if m:
+        return f"({m.group(1)}) {m.group(2)}-{m.group(3)}"
+    return ""
 
-def download_and_extract(url: str, cache_prefix: str) -> str:
-    txt_path = os.path.join(DATA_DIR, f"{cache_prefix}.txt")
-    if not os.path.exists(txt_path):
-        headers = {"User-Agent": "Mozilla/5.0"}
-        resp = requests.get(url, headers=headers, timeout=90)
-        resp.raise_for_status()
-        content = resp.content
-        if content[:2] == b"PK":
-            with zipfile.ZipFile(io.BytesIO(content)) as zf:
-                first_file = zf.namelist()[0]
-                with open(txt_path, "wb") as f:
-                    f.write(zf.read(first_file))
-        else:
-            with open(txt_path, "wb") as f:
-                f.write(content)
-    return txt_path
+def extract_emails_from_text(text: str) -> list:
+    if not text:
+        return []
+    found = EMAIL_REGEX.findall(text)
+    clean = []
+    for e in found:
+        el = e.lower()
+        if not any(el.endswith(ext) for ext in [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js"]):
+            if el not in clean:
+                clean.append(el)
+    return clean
 
-def query_nc_files(file_paths: list, min_age: int, max_age: int, only_phone: bool, city_filter: str, max_rows: int) -> pd.DataFrame:
-    con = duckdb.connect()
-    yr = datetime.now().year
-    queries = []
-    for fp in file_paths:
-        q = (
-            f"SELECT TRIM(first_name || ' ' || COALESCE(middle_name || ' ', '') || last_name) AS full_name, "
-            f"({yr} - TRY_CAST(birth_year AS INTEGER)) AS age, 'NC' AS state, "
-            f"res_city_desc AS city, zip_code, res_street_address AS street_address, "
-            f"full_phone_number AS phone_number, "
-            f"CASE WHEN ({yr} - TRY_CAST(birth_year AS INTEGER)) >= 65 THEN 'Medicare Eligible (65+)' ELSE 'Under-65 Demographic' END AS coverage_eligibility, "
-            f"'Official NC Public Record - Requires DNC Scrub Before Calling' AS compliance_notice "
-            f"FROM read_csv('{fp}', delim='\t', header=true, ignore_errors=true, all_varchar=true) "
-            f"WHERE status_cd = 'A' AND TRY_CAST(birth_year AS INTEGER) IS NOT NULL"
-        )
-        queries.append(q)
-    full_sql = " UNION ALL ".join(queries)
-    ph_sql = "AND phone_number IS NOT NULL AND LENGTH(TRIM(phone_number)) >= 10" if only_phone else ""
-    ct_sql = f"AND UPPER(TRIM(city)) LIKE '%{city_filter.strip().upper()}%'" if city_filter.strip() else ""
-    df = con.execute(f"SELECT DISTINCT * FROM ({full_sql}) WHERE age BETWEEN {min_age} AND {max_age} {ph_sql} {ct_sql} LIMIT {max_rows}").df()
-    con.close()
-    return df
-
-def query_oh_files(file_paths: list, min_age: int, max_age: int, city_filter: str, max_rows: int) -> pd.DataFrame:
-    con = duckdb.connect()
-    yr = datetime.now().year
-    queries = []
-    for fp in file_paths:
-        q = (
-            f"SELECT TRIM(FIRST_NAME || ' ' || COALESCE(MIDDLE_NAME || ' ', '') || LAST_NAME) AS full_name, "
-            f"({yr} - TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER)) AS age, 'OH' AS state, "
-            f"RESIDENTIAL_CITY AS city, RESIDENTIAL_ZIP AS zip_code, RESIDENTIAL_ADDRESS1 AS street_address, "
-            f"'' AS phone_number, "
-            f"CASE WHEN ({yr} - TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER)) >= 65 THEN 'Medicare Eligible (65+)' ELSE 'Under-65 Demographic' END AS coverage_eligibility, "
-            f"'Official OH Public Record - Demographic / Mail Use' AS compliance_notice "
-            f"FROM read_csv('{fp}', delim=',', header=true, ignore_errors=true, all_varchar=true) "
-            f"WHERE VOTER_STATUS = 'ACTIVE' AND TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER) IS NOT NULL"
-        )
-        queries.append(q)
-    full_sql = " UNION ALL ".join(queries)
-    ct_sql = f"AND UPPER(TRIM(city)) LIKE '%{city_filter.strip().upper()}%'" if city_filter.strip() else ""
-    df = con.execute(f"SELECT DISTINCT * FROM ({full_sql}) WHERE age BETWEEN {min_age} AND {max_age} {ct_sql} LIMIT {max_rows}").df()
-    con.close()
-    return df
-
-def query_fl_public_feed(url: str, cache_name: str, city_filter: str, only_phone: bool, max_rows: int) -> pd.DataFrame:
-    rows = []
-    headers = {"User-Agent": "Mozilla/5.0"}
-    target_cities = [city_filter.strip().upper()] if city_filter.strip() else FL_CITIES_BULK
-
-    for city_name in target_cities:
-        if len(rows) >= max_rows:
+def extract_person_name(title: str, snippet: str) -> tuple:
+    """Extracts individual person name and job role from public profile/page titles."""
+    role_found = "Business Owner / Executive"
+    for r in ROLE_KEYWORDS:
+        if re.search(rf"\b{re.escape(r)}\b", f"{title} {snippet}", re.IGNORECASE):
+            role_found = r
             break
-        skip = 0
-        while len(rows) < max_rows and skip <= 1000:
-            params = {
-                "version": "2.1",
-                "country_code": "US",
-                "state": "FL",
-                "city": city_name,
-                "enumeration_type": "NPI-1",
-                "limit": 200,
-                "skip": skip
-            }
-            resp = requests.get(NPI_API, params=params, headers=headers, timeout=60)
-            resp.raise_for_status()
-            results = resp.json().get("results", [])
-            if not results:
+
+    # Pattern 1: "John Doe - Founder at Acme | LinkedIn"
+    parts = re.split(r"\s[-|–—]\s", title)
+    candidate = parts[0].strip()
+    words = candidate.split()
+    if 2 <= len(words) <= 4 and all(w[0].isupper() for w in words if w.isalpha()):
+        # Exclude obvious company-only words
+        bad_words = {"inc", "llc", "corp", "ltd", "group", "agency", "services", "solutions", "florida", "miami"}
+        if not any(w.lower().strip(",.") in bad_words for w in words):
+            return candidate, role_found
+
+    return "", role_found
+
+def crawl_website_for_contacts(url: str) -> dict:
+    """Channel 2: Visits company site & /contact or /about pages to verify email and phone."""
+    result = {"email": "", "phone": ""}
+    if not url or not url.startswith("http"):
+        return result
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    pages_to_check = [url]
+    try:
+        resp = requests.get(url, headers=headers, timeout=8)
+        if resp.status_code == 200:
+            html = resp.text
+            emails = extract_emails_from_text(html)
+            phone = clean_phone(html)
+            if emails:
+                result["email"] = emails[0]
+            if phone:
+                result["phone"] = phone
+
+            if not result["email"] or not result["phone"]:
+                soup = BeautifulSoup(html, "html.parser")
+                for a in soup.find_all("a", href=True):
+                    href = a["href"].lower()
+                    if any(k in href for k in ["contact", "about", "team", "leadership"]):
+                        full_sub = urljoin(url, a["href"])
+                        if urlparse(full_sub).netloc == urlparse(url).netloc and full_sub not in pages_to_check:
+                            pages_to_check.append(full_sub)
+                            if len(pages_to_check) >= 3:
+                                break
+
+        for sub_url in pages_to_check[1:]:
+            if result["email"] and result["phone"]:
                 break
+            r2 = requests.get(sub_url, headers=headers, timeout=6)
+            if r2.status_code == 200:
+                if not result["email"]:
+                    em2 = extract_emails_from_text(r2.text)
+                    if em2:
+                        result["email"] = em2[0]
+                if not result["phone"]:
+                    ph2 = clean_phone(r2.text)
+                    if ph2:
+                        result["phone"] = ph2
+    except Exception:
+        pass
+    return result
 
-            for r in results:
-                basic = r.get("basic", {})
-                addrs = r.get("addresses", [])
-                loc = next((a for a in addrs if a.get("address_purpose") == "LOCATION"), addrs[0] if addrs else {})
-                taxes = r.get("taxonomies", [])
-                spec = taxes[0].get("desc", "") if taxes else ""
+def run_multichannel_people_search(state: str, city: str, industry: str, target_count: int = 100) -> pd.DataFrame:
+    """Combines multiple public search channels + live website contact crawling."""
+    loc_str = f"{city} {state}".strip() if city.strip() else state.strip()
+    ind_str = industry.strip() if industry.strip() else "Business"
 
-                full_name = f"{basic.get('first_name', '')} {basic.get('middle_name', '')} {basic.get('last_name', '')}".replace("  ", " ").strip()
-                phone = loc.get("telephone_number", "")
+    # Multi-channel search queries targeting individual founders, owners, and executives
+    queries = [
+        f'"{loc_str}" "{ind_str}" "Founder" OR "Owner" email "@"',
+        f'"{loc_str}" "{ind_str}" "CEO" OR "President" contact phone',
+        f'site:https://linkedin.com "{loc_str}" "{ind_str}" ("Founder" OR "Owner" OR "CEO")',
+        f'"{loc_str}" "{ind_str}" "Managing Partner" OR "Principal" website',
+    ]
 
-                if only_phone and len(re.sub(r"\D", "", str(phone))) < 10:
-                    continue
+    raw_hits = []
+    seen_links = set()
 
-                rows.append({
-                    "full_name": full_name,
-                    "credential": basic.get("credential", ""),
-                    "specialty": spec,
-                    "state": "FL",
-                    "city": loc.get("city", ""),
-                    "zip_code": str(loc.get("postal_code", ""))[:5],
-                    "street_address": loc.get("address_1", ""),
-                    "phone_number": phone,
-                    "compliance_notice": "Official Federal CMS/NPI Public Registry (Legitimate Public Record)"
-                })
-                if len(rows) >= max_rows:
-                    break
-            skip += 200
+    with DDGS() as ddgs:
+        for q in queries:
+            if len(raw_hits) >= target_count * 2:
+                break
+            try:
+                for item in ddgs.text(q, region="us-en", max_results=40):
+                    href = item.get("href", "")
+                    if not href or href in seen_links:
+                        continue
+                    seen_links.add(href)
+                    raw_hits.append(item)
+            except Exception:
+                time.sleep(1)
 
-    if not rows:
+    records = []
+    websites_to_crawl = []
+
+    for idx, item in enumerate(raw_hits):
+        title = item.get("title", "")
+        body = item.get("body", "")
+        href = item.get("href", "")
+        combined = f"{title} {body}"
+
+        person_name, role = extract_person_name(title, body)
+        if not person_name:
+            continue
+
+        emails = extract_emails_from_text(combined)
+        phone = clean_phone(combined)
+        domain = urlparse(href).netloc.replace("www.", "")
+        is_linkedin = "linkedin.com" in domain
+
+        rec = {
+            "full_name": person_name,
+            "role_title": role,
+            "state": state.upper(),
+            "city": city.title() if city.strip() else "Statewide",
+            "industry": ind_str,
+            "email": emails[0] if emails else "",
+            "phone_number": phone,
+            "source_url": href,
+            "channel": "Public Profile Index" if is_linkedin else "Company & Web Directory",
+            "compliance_notice": "Public B2B/Executive Record - Verify DNC/CAN-SPAM Before Outreach"
+        }
+        records.append(rec)
+        if not is_linkedin and (not rec["email"] or not rec["phone_number"]):
+            websites_to_crawl.append((len(records) - 1, href))
+
+        if len(records) >= target_count:
+            break
+
+    # Parallel Channel 2 Enrichment: crawl company websites for missing emails/phones
+    if websites_to_crawl:
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            future_map = {pool.submit(crawl_website_for_contacts, url): r_idx for r_idx, url in websites_to_crawl[:60]}
+            for fut in as_completed(future_map):
+                r_idx = future_map[fut]
+                try:
+                    enriched = fut.result()
+                    if not records[r_idx]["email"] and enriched["email"]:
+                        records[r_idx]["email"] = enriched["email"]
+                    if not records[r_idx]["phone_number"] and enriched["phone"]:
+                        records[r_idx]["phone_number"] = enriched["phone"]
+                except Exception:
+                    pass
+
+    if not records:
         return pd.DataFrame()
-    return pd.DataFrame(rows).drop_duplicates().head(max_rows).reset_index(drop=True)
+
+    df = pd.DataFrame(records).drop_duplicates(subset=["full_name", "source_url"]).head(target_count).reset_index(drop=True)
+    return df
