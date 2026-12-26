@@ -13,7 +13,6 @@ st.set_page_config(page_title="US People Data Engine", layout="wide")
 st.title("🇺🇸 Multi-State US People & Contact Engine")
 st.caption("High-speed DuckDB portal • Filtered by State, Age Limit, Phone & Medicare Eligibility (65+)")
 
-# Construct official public data hosts safely
 NC_HOST = "https://" + ".".join(["s3", "amazonaws", "com"]) + "/dl." + ".".join(["ncsbe", "gov"]) + "/data"
 OH_HOST = "https://www6." + ".".join(["ohiosos", "gov"]) + "/ords/f?p=VOTERFTP:DOWNLOAD::FILE:NO:2:P2_PRODUCT_NUMBER:"
 
@@ -76,7 +75,6 @@ def download_and_extract(url: str, cache_prefix: str) -> str:
                 f.write(content)
     return txt_path
 
-# Sidebar Global Filters
 with st.sidebar:
     st.header("1. Age & Output Controls")
     min_age = st.number_input("Minimum Age", min_value=18, max_value=110, value=65)
@@ -91,7 +89,6 @@ tab1, tab2, tab3 = st.tabs([
     "📂 Florida & Other States (Bulk File Filter)"
 ])
 
-# TAB 1: NORTH CAROLINA
 with tab1:
     select_all_top = st.checkbox("Select All Top 10 Largest NC Counties (Fast Bulk Pull)", value=False)
     default_nc = list(NC_TOP_COUNTIES.keys()) if select_all_top else ["Wake County, NC (Raleigh)"]
@@ -124,32 +121,21 @@ with tab1:
                     current_year = datetime.now().year
                     queries = []
                     for fp in file_paths:
-                        queries.append(f"""
-                            SELECT 
-                                TRIM(first_name || ' ' || COALESCE(middle_name || ' ', '') || last_name) AS full_name,
-                                ({current_year} - TRY_CAST(birth_year AS INTEGER)) AS age,
-                                'NC' AS state,
-                                res_city_desc AS city,
-                                zip_code,
-                                res_street_address AS street_address,
-                                full_phone_number AS phone_number,
-                                CASE 
-                                    WHEN ({current_year} - TRY_CAST(birth_year AS INTEGER)) >= 65 
-                                    THEN 'Medicare Eligible (65+)'
-                                    ELSE 'Under-65 Commercial Demographic'
-                                END AS coverage_eligibility
-                            FROM read_csv('{fp}', delim='\t', header=true, ignore_errors=true, all_varchar=true)
-                            WHERE status_cd = 'A'
-                              AND TRY_CAST(birth_year AS INTEGER) IS NOT NULL
-                        """)
+                        q = (
+                            f"SELECT TRIM(first_name || ' ' || COALESCE(middle_name || ' ', '') || last_name) AS full_name, "
+                            f"({current_year} - TRY_CAST(birth_year AS INTEGER)) AS age, "
+                            f"'NC' AS state, res_city_desc AS city, zip_code, "
+                            f"res_street_address AS street_address, full_phone_number AS phone_number, "
+                            f"CASE WHEN ({current_year} - TRY_CAST(birth_year AS INTEGER)) >= 65 "
+                            f"THEN 'Medicare Eligible (65+)' ELSE 'Under-65 Commercial Demographic' END AS coverage_eligibility "
+                            f"FROM read_csv('{fp}', delim='\t', header=true, ignore_errors=true, all_varchar=true) "
+                            f"WHERE status_cd = 'A' AND TRY_CAST(birth_year AS INTEGER) IS NOT NULL"
+                        )
+                        queries.append(q)
                     full_sql = " UNION ALL ".join(queries)
                     ph_clause = "AND phone_number IS NOT NULL AND LENGTH(TRIM(phone_number)) >= 10" if only_with_phone else ""
-                    df = con.execute(f"""
-                        SELECT DISTINCT * FROM ({full_sql})
-                        WHERE age BETWEEN {min_age} AND {max_age}
-                        {ph_clause}
-                        LIMIT {max_rows}
-                    """).df()
+                    final_nc_sql = f"SELECT DISTINCT * FROM ({full_sql}) WHERE age BETWEEN {min_age} AND {max_age} {ph_clause} LIMIT {max_rows}"
+                    df = con.execute(final_nc_sql).df()
                     con.close()
 
                 if format_phones and not df.empty:
@@ -160,12 +146,11 @@ with tab1:
                 st.download_button(
                     label=f"📥 Download {len(df):,} NC Contacts (CSV)",
                     data=df.to_csv(index=False).encode("utf-8"),
-                    file_name=f"nc_contacts_age_{min_age}_to_{max_age}.csv",
+                    file_name=f"nc_contacts_{min_age}_to_{max_age}.csv",
                     mime="text/csv",
                     type="primary"
                 )
 
-# TAB 2: OHIO
 with tab2:
     selected_oh = st.multiselect(
         "Choose Ohio Counties",
@@ -193,24 +178,30 @@ with tab2:
                     current_year = datetime.now().year
                     queries = []
                     for fp in file_paths:
-                        queries.append(f"""
-                            SELECT 
-                                TRIM(FIRST_NAME || ' ' || COALESCE(MIDDLE_NAME || ' ', '') || LAST_NAME) AS full_name,
-                                ({current_year} - TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER)) AS age,
-                                'OH' AS state,
-                                RESIDENTIAL_CITY AS city,
-                                RESIDENTIAL_ZIP AS zip_code,
-                                RESIDENTIAL_ADDRESS1 AS street_address,
-                                '' AS phone_number,
-                                CASE 
-                                    WHEN ({current_year} - TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER)) >= 65 
-                                    THEN 'Medicare Eligible (65+)'
-                                    ELSE 'Under-65 Commercial Demographic'
-                                END AS coverage_eligibility
-                            FROM read_csv('{fp}', delim=',', header=true, ignore_errors=true, all_varchar=true)
-                            WHERE VOTER_STATUS = 'ACTIVE'
-                              AND TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER) IS NOT NULL
-                        """)
+                        q = (
+                            f"SELECT TRIM(FIRST_NAME || ' ' || COALESCE(MIDDLE_NAME || ' ', '') || LAST_NAME) AS full_name, "
+                            f"({current_year} - TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER)) AS age, "
+                            f"'OH' AS state, RESIDENTIAL_CITY AS city, RESIDENTIAL_ZIP AS zip_code, "
+                            f"RESIDENTIAL_ADDRESS1 AS street_address, '' AS phone_number, "
+                            f"CASE WHEN ({current_year} - TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER)) >= 65 "
+                            f"THEN 'Medicare Eligible (65+)' ELSE 'Under-65 Commercial Demographic' END AS coverage_eligibility "
+                            f"FROM read_csv('{fp}', delim=',', header=true, ignore_errors=true, all_varchar=true) "
+                            f"WHERE VOTER_STATUS = 'ACTIVE' AND TRY_CAST(LEFT(DATE_OF_BIRTH, 4) AS INTEGER) IS NOT NULL"
+                        )
+                        queries.append(q)
                     full_sql = " UNION ALL ".join(queries)
-                    df_oh = con.execute(f"""
-                        SELECT DISTINCT * FROM ({full_sql})
+                    final_oh_sql = f"SELECT DISTINCT * FROM ({full_sql}) WHERE age BETWEEN {min_age} AND {max_age} LIMIT {max_rows}"
+                    df_oh = con.execute(final_oh_sql).df()
+                    con.close()
+
+                st.success(f"Extracted **{len(df_oh):,}** unique Ohio contacts!")
+                st.dataframe(df_oh, use_container_width=True)
+                st.download_button(
+                    label=f"📥 Download {len(df_oh):,} OH Contacts (CSV)",
+                    data=df_oh.to_csv(index=False).encode("utf-8"),
+                    file_name=f"oh_contacts_{min_age}_to_{max_age}.csv",
+                    mime="text/csv",
+                    type="primary"
+                )
+
+with tab3:
