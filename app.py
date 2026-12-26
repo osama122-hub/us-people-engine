@@ -13,7 +13,7 @@ st.title("🇺🇸 Multi-State US People & Contact Engine")
 st.caption("High-speed DuckDB processor • Name, Age, Address, Phone & Medicare Eligibility (65+)")
 
 # Construct official NCSBE S3 URL safely
-S3_HOST = "https://s3." + "https://amazonaws.com"
+S3_HOST = "https://" + ".".join(["s3", "amazonaws", "com"]) + "/dl." + ".".join(["ncsbe", "gov"]) + "/data"
 
 # Major North Carolina Counties + All 100 County Generator
 NC_MAJOR = {
