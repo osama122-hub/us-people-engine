@@ -66,3 +66,39 @@ def fetch_fl_county_nal_from_dor(county_name: str, roll_year: str = "2026") -> s
         f"FDOR direct link for {county_name} ({roll_year}) was blocked or unavailable ({last_err or 'HTTP 403/404'}). "
         f"Download the county ZIP directly from {FL_DOR_PORTAL_URL} and drop it in Option 2 below."
     )
+
+def process_fl_property_roll(file_path: str, city_filter: str, only_senior_65: bool, max_rows: int) -> pd.DataFrame:
+    con = duckdb.connect()
+    sample = con.execute(f"SELECT * FROM read_csv_auto('{file_path}', ignore_errors=true, all_varchar=true) LIMIT 1").df()
+    cols_upper = {c.upper(): c for c in sample.columns}
+
+    name_col = cols_upper.get("OWN_NAME", sample.columns[0])
+    addr_col = cols_upper.get("OWN_ADDR1", "''")
+    city_col = cols_upper.get("OWN_CITY", "''")
+    state_col = cols_upper.get("OWN_STATE", "'FL'")
+    zip_col = cols_upper.get("OWN_ZIPCD", "''")
+
+    senior_cols = [cols_upper[c] for c in ["EXMPT_02", "EXMPT_03", "SENIOR_EXMPT"] if c in cols_upper]
+    if senior_cols:
+        conds = " OR ".join([f"TRY_CAST({c} AS DOUBLE) > 0" for c in senior_cols])
+        senior_expr = f"CASE WHEN ({conds}) THEN 'Verified Senior Homestead (Age 65+)' ELSE 'General FL Homeowner' END"
+        senior_where = f"AND ({conds})" if only_senior_65 else ""
+    else:
+        senior_expr = "'FL Property Owner (Check Exemption Code)'"
+        senior_where = ""
+
+    ct_where = f"AND UPPER(TRIM(city)) LIKE '%{city_filter.strip().upper()}%'" if (city_filter.strip() and city_col != "''") else ""
+
+    sql = (
+        f"SELECT DISTINCT * FROM ("
+        f"SELECT TRIM({name_col}) AS homeowner_name, 'FL' AS state, TRIM({city_col}) AS city, "
+        f"TRIM({zip_col}) AS zip_code, TRIM({addr_col}) AS mailing_address, "
+        f"{senior_expr} AS age_demographic, "
+        f"'Florida Dept. of Revenue Public Property Roll (100% Free Public Domain)' AS source_notice "
+        f"FROM read_csv_auto('{file_path}', ignore_errors=true, all_varchar=true) "
+        f"WHERE UPPER(TRIM({state_col})) = 'FL' {senior_where}"
+        f") WHERE homeowner_name IS NOT NULL AND homeowner_name <> '' {ct_where} LIMIT {max_rows}"
+    )
+    df = con.execute(sql).df()
+    con.close()
+    return df
