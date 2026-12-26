@@ -136,13 +136,16 @@ def query_fl_public_feed(url: str, cache_name: str, city_filter: str, only_phone
             "skip": skip
         }
         if city_filter.strip():
-            params["city"] = city_filter.strip().upper()
+            params = {
+                "version": "2.1",
+                "country_code": "US",
+                "state": "FL",
+                "city": city_name,
+                "enumeration_type": "NPI-1",
+                "limit": 200,
+                "skip": skip
+            }
 
-        resp = requests.get(NPI_API, params=params, headers=headers, timeout=60)
-        resp.raise_for_status()
-        results = resp.json().get("results", [])
-        if not results:
-            break
 
         for r in results:
             basic = r.get("basic", {})
